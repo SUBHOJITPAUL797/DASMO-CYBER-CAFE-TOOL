@@ -16,8 +16,8 @@ android {
     applicationId = "tools.subhojit.dasmo"
     minSdk = 24
     targetSdk = 36
-    versionCode = 37
-    versionName = "1.3.6"
+    versionCode = 38
+    versionName = "1.3.7"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
