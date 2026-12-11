@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Matrix
-import android.graphics.pdf.PdfDocument
 import android.media.ExifInterface
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
@@ -858,230 +857,30 @@ object ImageProcessor {
         outputFile: File,
         targetSizeKb: Int,
         autoEnhance: Boolean = true
-    ): File? = withContext(Dispatchers.IO) {
-        if (imageFiles.isEmpty()) return@withContext null
-        val targetSizeBytes = (targetSizeKb * 1024).coerceAtLeast(15 * 1024)
-
-        val tempDir = File(outputFile.parentFile ?: File("."), "temp_pdf_pages_${System.currentTimeMillis()}")
-        tempDir.mkdirs()
-        val processedPageFiles = mutableListOf<File>()
-
-        try {
-            // Scale initial page dimensions intelligently based on per-page KB budget
-            val kbPerPage = (targetSizeKb / imageFiles.size.coerceAtLeast(1)).coerceAtLeast(25)
-            val maxPageW = when {
-                kbPerPage >= 300 -> 1654
-                kbPerPage >= 120 -> 1400
-                kbPerPage >= 60 -> 1150
-                else -> 920
-            }
-            val maxPageH = (maxPageW * 1.414f).toInt()
-
-            for ((idx, imageFile) in imageFiles.withIndex()) {
-                val bmp = decodeSampledBitmap(imageFile.absolutePath, maxPageW, maxPageH) ?: continue
-                val enhanced = if (autoEnhance) applySmartTextEnhancement(bmp) else applyLosslessLookingMicroDenoise(bmp)
-                if (enhanced != bmp) bmp.recycle()
-
-                val tempPageFile = File(tempDir, "page_$idx.jpg")
-                FileOutputStream(tempPageFile).use { fos ->
-                    enhanced.compress(Bitmap.CompressFormat.JPEG, 88, fos)
-                }
-                enhanced.recycle()
-                processedPageFiles.add(tempPageFile)
-            }
-
-            if (processedPageFiles.isEmpty()) return@withContext null
-
-            var bestStream: ByteArrayOutputStream? = null
-            var smallestStream: ByteArrayOutputStream? = null
-            var smallestSize = Long.MAX_VALUE
-            var lowScale = 0.22f
-            var highScale = 1.0f
-            var iterations = 0
-
-            // Fast 7-step binary search with early exit once within 85%..100% of target budget
-            while (lowScale <= highScale && iterations < 7) {
-                iterations++
-                val midScale = if (iterations == 1 && kbPerPage >= 150) 0.85f else (lowScale + highScale) / 2f
-                val document = PdfDocument()
-                var canProcess = true
-
-                for ((index, pageFile) in processedPageFiles.withIndex()) {
-                    val pageBmp = BitmapFactory.decodeFile(pageFile.absolutePath)
-                    if (pageBmp == null) {
-                        canProcess = false
-                        break
-                    }
-
-                    val width = (pageBmp.width * midScale).toInt().coerceAtLeast(1)
-                    val height = (pageBmp.height * midScale).toInt().coerceAtLeast(1)
-
-                    val scaledBitmap = if (midScale < 0.99f) {
-                        Bitmap.createScaledBitmap(pageBmp, width, height, true)
-                    } else {
-                        pageBmp
-                    }
-
-                    val pdfWidth = 595
-                    val pdfHeight = (595f * (scaledBitmap.height.toFloat() / scaledBitmap.width.toFloat())).toInt().coerceAtLeast(1)
-
-                    val pageInfo = PdfDocument.PageInfo.Builder(pdfWidth, pdfHeight, index + 1).create()
-                    val page = document.startPage(pageInfo)
-
-                    val destRect = android.graphics.RectF(0f, 0f, pdfWidth.toFloat(), pdfHeight.toFloat())
-                    page.canvas.drawBitmap(scaledBitmap, null, destRect, highQualityPaint)
-                    document.finishPage(page)
-
-                    if (scaledBitmap != pageBmp) {
-                        scaledBitmap.recycle()
-                    }
-                    pageBmp.recycle()
-                }
-
-                if (!canProcess) {
-                    document.close()
-                    break
-                }
-
-                val tempStream = ByteArrayOutputStream()
-                document.writeTo(tempStream)
-                document.close()
-
-                val size = tempStream.size().toLong()
-                if (size < smallestSize) {
-                    smallestSize = size
-                    smallestStream = tempStream
-                }
-
-                if (size <= targetSizeBytes) {
-                    bestStream = tempStream
-                    if (size >= (targetSizeBytes * 0.85).toLong()) {
-                        break
-                    }
-                    lowScale = midScale + 0.04f
-                } else {
-                    highScale = midScale - 0.04f
-                }
-            }
-
-            val finalStream = bestStream ?: smallestStream
-            if (finalStream != null && finalStream.size() > 0) {
-                outputFile.parentFile?.mkdirs()
-                FileOutputStream(outputFile).use { fos ->
-                    fos.write(finalStream.toByteArray())
-                }
-                return@withContext outputFile
-            }
-
-            return@withContext null
-        } finally {
-            try { tempDir.deleteRecursively() } catch (e: Exception) {}
-        }
-    }
+    ): File? = DirectDctPdfEngine.buildMultiPagePdf(
+        imageFiles = imageFiles,
+        outputFile = outputFile,
+        targetSizeKb = targetSizeKb,
+        autoEnhance = autoEnhance,
+        decodeBitmap = ::decodeSampledBitmap,
+        enhanceBitmap = ::applySmartTextEnhancement,
+        microDenoiseBitmap = ::applyLosslessLookingMicroDenoise
+    )
 
     suspend fun convertToPdf(
         imageFile: File,
         outputFile: File,
         targetSizeKb: Int,
         autoEnhance: Boolean = true
-    ): File? = withContext(Dispatchers.IO) {
-        val maxInitDim = when {
-            targetSizeKb >= 500 -> 2400
-            targetSizeKb >= 200 -> 1850
-            targetSizeKb >= 90 -> 1500
-            else -> 1200
-        }
-        var originalBitmap = decodeSampledBitmap(imageFile.absolutePath, maxInitDim, maxInitDim) ?: return@withContext null
-        val targetSizeBytes = (targetSizeKb * 1024).coerceAtLeast(10 * 1024)
-
-        val processedBmp = if (autoEnhance) {
-            applySmartTextEnhancement(originalBitmap)
-        } else {
-            applyLosslessLookingMicroDenoise(originalBitmap)
-        }
-        if (processedBmp != originalBitmap) {
-            originalBitmap.recycle()
-            originalBitmap = processedBmp
-        }
-
-        val configBmp = originalBitmap.copy(Bitmap.Config.RGB_565, false)
-        if (configBmp != null && configBmp != originalBitmap) {
-            originalBitmap.recycle()
-            originalBitmap = configBmp
-        }
-
-        var bestStream: ByteArrayOutputStream? = null
-        var smallestStream: ByteArrayOutputStream? = null
-        var smallestSize = Long.MAX_VALUE
-        var lowScale = 0.18f
-        var highScale = 1.0f
-        var iterations = 0
-
-        while (lowScale <= highScale && iterations < 8) {
-            iterations++
-            val midScale = if (iterations == 1 && targetSizeKb >= 180) 0.88f else (lowScale + highScale) / 2f
-
-            val width = (originalBitmap.width * midScale).toInt()
-            val height = (originalBitmap.height * midScale).toInt()
-
-            if (width <= 0 || height <= 0) break
-
-            val scaledBitmap = if (midScale < 0.99f) {
-                Bitmap.createScaledBitmap(originalBitmap, width, height, true)
-            } else {
-                originalBitmap
-            }
-
-            val document = PdfDocument()
-            val pdfWidth = 595
-            val pdfHeight = (595f * (scaledBitmap.height.toFloat() / scaledBitmap.width.toFloat())).toInt().coerceAtLeast(1)
-
-            val pageInfo = PdfDocument.PageInfo.Builder(pdfWidth, pdfHeight, 1).create()
-            val page = document.startPage(pageInfo)
-
-            val destRect = android.graphics.RectF(0f, 0f, pdfWidth.toFloat(), pdfHeight.toFloat())
-            page.canvas.drawBitmap(scaledBitmap, null, destRect, highQualityPaint)
-
-            document.finishPage(page)
-
-            val tempStream = ByteArrayOutputStream()
-            document.writeTo(tempStream)
-            document.close()
-
-            if (scaledBitmap != originalBitmap) {
-                scaledBitmap.recycle()
-            }
-
-            val size = tempStream.size().toLong()
-            if (size < smallestSize) {
-                smallestSize = size
-                smallestStream = tempStream
-            }
-
-            if (size <= targetSizeBytes) {
-                bestStream = tempStream
-                if (size >= (targetSizeBytes * 0.86).toLong()) {
-                    break
-                }
-                lowScale = midScale + 0.04f
-            } else {
-                highScale = midScale - 0.04f
-            }
-        }
-
-        if (!originalBitmap.isRecycled) originalBitmap.recycle()
-
-        val finalStream = bestStream ?: smallestStream
-        if (finalStream != null && finalStream.size() > 0) {
-            outputFile.parentFile?.mkdirs()
-            FileOutputStream(outputFile).use { fos ->
-                fos.write(finalStream.toByteArray())
-            }
-            return@withContext outputFile
-        }
-
-        return@withContext null
-    }
+    ): File? = DirectDctPdfEngine.buildSinglePagePdf(
+        imageFile = imageFile,
+        outputFile = outputFile,
+        targetSizeKb = targetSizeKb,
+        autoEnhance = autoEnhance,
+        decodeBitmap = ::decodeSampledBitmap,
+        enhanceBitmap = ::applySmartTextEnhancement,
+        microDenoiseBitmap = ::applyLosslessLookingMicroDenoise
+    )
 
     fun extractPagesFromPdf(context: Context, pdfFile: File, tempDir: File): List<File> {
         val extractedFiles = mutableListOf<File>()
@@ -1119,6 +918,155 @@ object ImageProcessor {
             e.printStackTrace()
         }
         return extractedFiles
+    }
+
+    sealed interface PdfInspectResult {
+        data class Ready(val pageCount: Int, val fileSizeBytes: Long) : PdfInspectResult
+        data class Error(val message: String, val isPasswordProtected: Boolean = false) : PdfInspectResult
+    }
+
+    sealed interface PdfShrinkOutcome {
+        data class Success(
+            val outputFile: File,
+            val originalBytes: Long,
+            val compressedBytes: Long,
+            val pageCount: Int
+        ) : PdfShrinkOutcome
+
+        data class Failure(val message: String) : PdfShrinkOutcome
+    }
+
+    suspend fun inspectPdfFile(pdfFile: File): PdfInspectResult = withContext(Dispatchers.IO) {
+        if (!pdfFile.exists() || pdfFile.length() <= 0L) {
+            return@withContext PdfInspectResult.Error("Selected PDF file is empty or unreadable.")
+        }
+        try {
+            android.os.ParcelFileDescriptor.open(pdfFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                android.graphics.pdf.PdfRenderer(fd).use { renderer ->
+                    val count = renderer.pageCount
+                    if (count <= 0) {
+                        PdfInspectResult.Error("This PDF has no readable pages.")
+                    } else {
+                        PdfInspectResult.Ready(pageCount = count, fileSizeBytes = pdfFile.length())
+                    }
+                }
+            }
+        } catch (_: SecurityException) {
+            PdfInspectResult.Error(
+                message = "This PDF is password-protected. Please unlock it first before shrinking.",
+                isPasswordProtected = true
+            )
+        } catch (e: Exception) {
+            e.printStackTrace()
+            PdfInspectResult.Error("Could not open this PDF (${e.localizedMessage ?: "corrupted or unsupported file"}).")
+        }
+    }
+
+    /**
+     * Re-compresses any existing PDF on the phone (e.g. WhatsApp/Downloads) down to an exact KB
+     * target using Android's PdfRenderer + our Ghostscript-grade DirectDctPdfEngine.
+     */
+    suspend fun compressExistingPdf(
+        context: Context,
+        sourcePdfFile: File,
+        outputPdfFile: File,
+        targetSizeKb: Int,
+        autoEnhance: Boolean = true,
+        onProgress: (progressFraction: Float, statusLabel: String) -> Unit = { _, _ -> }
+    ): PdfShrinkOutcome = withContext(Dispatchers.IO) {
+        if (!sourcePdfFile.exists() || sourcePdfFile.length() <= 0L) {
+            return@withContext PdfShrinkOutcome.Failure("Source PDF file not found.")
+        }
+        val originalBytes = sourcePdfFile.length()
+        val tempDir = File(context.cacheDir, "shrink_pdf_${System.currentTimeMillis()}").apply { mkdirs() }
+        val renderedPages = mutableListOf<File>()
+
+        try {
+            val pageCount: Int
+            android.os.ParcelFileDescriptor.open(sourcePdfFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                android.graphics.pdf.PdfRenderer(fd).use { renderer ->
+                    pageCount = renderer.pageCount
+                    if (pageCount <= 0) {
+                        return@withContext PdfShrinkOutcome.Failure("This PDF has 0 pages.")
+                    }
+
+                    val perPageKb = (targetSizeKb / pageCount.coerceAtLeast(1)).coerceAtLeast(8)
+                    val renderMaxDim = when {
+                        perPageKb >= 300 -> 2200
+                        perPageKb >= 140 -> 1850
+                        perPageKb >= 70 -> 1550
+                        else -> 1280
+                    }
+
+                    for (i in 0 until pageCount) {
+                        val renderProgress = 0.05f + (i.toFloat() / pageCount.toFloat()) * 0.55f
+                        onProgress(renderProgress, "Rendering page ${i + 1} of $pageCount...")
+
+                        renderer.openPage(i).use { page ->
+                            val pageMax = max(page.width, page.height).coerceAtLeast(1)
+                            val scale = (renderMaxDim.toFloat() / pageMax.toFloat()).coerceIn(1.0f, 3.0f)
+                            val w = (page.width * scale).toInt().coerceIn(240, 2480)
+                            val h = (page.height * scale).toInt().coerceIn(240, 3508)
+
+                            val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                            try {
+                                val canvas = Canvas(bitmap)
+                                canvas.drawColor(0xFFFFFFFF.toInt())
+                                page.render(
+                                    bitmap,
+                                    null,
+                                    null,
+                                    android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_PRINT
+                                )
+
+                                val pageFile = File(tempDir, "page_${i + 1}.jpg")
+                                FileOutputStream(pageFile).use { fos ->
+                                    bitmap.compress(Bitmap.CompressFormat.JPEG, 95, fos)
+                                }
+                                renderedPages.add(pageFile)
+                            } finally {
+                                if (!bitmap.isRecycled) bitmap.recycle()
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (renderedPages.isEmpty()) {
+                return@withContext PdfShrinkOutcome.Failure("Failed to render PDF pages.")
+            }
+
+            onProgress(0.68f, "Compressing $pageCount page${if (pageCount == 1) "" else "s"} to ${targetSizeKb} KB...")
+            val builtPdf = convertToMultiPagePdf(
+                imageFiles = renderedPages,
+                outputFile = outputPdfFile,
+                targetSizeKb = targetSizeKb,
+                autoEnhance = autoEnhance
+            )
+
+            if (builtPdf == null || !builtPdf.exists() || builtPdf.length() <= 0L) {
+                return@withContext PdfShrinkOutcome.Failure("Could not generate compressed PDF. Try increasing target size.")
+            }
+
+            onProgress(0.95f, "Finalizing compressed PDF...")
+            PdfShrinkOutcome.Success(
+                outputFile = builtPdf,
+                originalBytes = originalBytes,
+                compressedBytes = builtPdf.length(),
+                pageCount = pageCount
+            )
+        } catch (_: SecurityException) {
+            PdfShrinkOutcome.Failure("This PDF is password-protected and cannot be shrunk directly.")
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            e.printStackTrace()
+            PdfShrinkOutcome.Failure("Compression failed: ${e.localizedMessage ?: e.message ?: "Unknown error"}")
+        } finally {
+            try {
+                tempDir.deleteRecursively()
+            } catch (_: Exception) {}
+        }
     }
 
     suspend fun getOrCreateThumbnailFile(context: Context, localFilePath: String): File? = withContext(Dispatchers.IO) {

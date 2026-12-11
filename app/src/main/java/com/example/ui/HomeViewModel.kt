@@ -6,6 +6,9 @@ import com.google.firebase.storage.FirebaseStorage
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Base64
 import androidx.lifecycle.ViewModel
@@ -24,6 +27,8 @@ import com.example.network.InlineData
 import com.example.network.Part
 import com.example.network.GoogleDriveClient
 import com.example.network.GoogleDriveFolder
+import com.example.worker.DriveAutoSyncScheduler
+import com.example.worker.DriveSyncCoordination
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -92,6 +97,20 @@ sealed interface StatusBannerState {
         val message: String,
         val tone: StatusBannerTone
     ) : StatusBannerState
+}
+
+sealed interface AutoRetrySyncState {
+    data object Idle : AutoRetrySyncState
+    data class WaitingForNetwork(val pendingCount: Int) : AutoRetrySyncState
+    data class Scheduled(
+        val pendingCount: Int,
+        val attempt: Int,
+        val nextRetryDelaySec: Int
+    ) : AutoRetrySyncState
+    data class RetryingNow(
+        val pendingCount: Int,
+        val activeLabel: String
+    ) : AutoRetrySyncState
 }
 
 sealed interface FolderBrowserAsyncState {
@@ -197,6 +216,11 @@ class HomeViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        synchronized(autoRetryLock) {
+            autoRetryJob?.cancel()
+        }
+        unregisterNetworkRecoveryCallback()
+        cleanupShrinkPdfTempFile()
         try {
             textRecognizer.close()
         } catch (e: Exception) {
@@ -268,6 +292,8 @@ class HomeViewModel(
         viewModelScope.launch {
             settingsRepository.setGoogleEmail(normalizedEmail)
             observeUserDoc(normalizedEmail, deviceId)
+            autoRetryAttemptCount.set(0)
+            scheduleAutoRetryPendingUploads(reason = "google_login", immediate = true)
         }
     }
 
@@ -727,11 +753,341 @@ class HomeViewModel(
         _subfolderAtLastSizeChange.value = value
     }
 
+    private val _autoRetrySyncState = MutableStateFlow<AutoRetrySyncState>(AutoRetrySyncState.Idle)
+    val autoRetrySyncState: StateFlow<AutoRetrySyncState> = _autoRetrySyncState.asStateFlow()
+
+    private val inFlightDocIds = DriveSyncCoordination.inFlightDocIds
+    private val isAutoRetrySweeping = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pendingResweepRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val autoRetryLock = Any()
+    private var autoRetryJob: kotlinx.coroutines.Job? = null
+    private val autoRetryAttemptCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val _shrinkPdfUiState = MutableStateFlow<ShrinkPdfUiState>(ShrinkPdfUiState.Idle)
+    val shrinkPdfUiState: StateFlow<ShrinkPdfUiState> = _shrinkPdfUiState.asStateFlow()
+    private var activeShrinkTempFile: File? = null
+    private var shrinkPdfJob: kotlinx.coroutines.Job? = null
+
     init {
         viewModelScope.launch {
             _targetSubfolder.value = settingsRepository.targetSubfolder.first()
         }
         updatePublicFolderSize()
+        registerNetworkRecoveryCallback()
+        // Automatically sweep any previously failed/pending Drive uploads shortly after app launch
+        viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(2500L)
+            scheduleAutoRetryPendingUploads(reason = "app_launch", immediate = true)
+        }
+    }
+
+    private fun isInternetAvailable(): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val activeNetwork = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun registerNetworkRecoveryCallback() {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    autoRetryAttemptCount.set(0)
+                    scheduleAutoRetryPendingUploads(reason = "network_available", immediate = true)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                        _autoRetrySyncState.value is AutoRetrySyncState.WaitingForNetwork
+                    ) {
+                        autoRetryAttemptCount.set(0)
+                        scheduleAutoRetryPendingUploads(reason = "network_validated", immediate = true)
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        if (!isInternetAvailable()) {
+                            val pending = getEligibleAutoRetryDocuments()
+                            if (pending.isNotEmpty() && !isAutoRetrySweeping.get()) {
+                                synchronized(autoRetryLock) {
+                                    autoRetryJob?.cancel()
+                                }
+                                _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(pending.size)
+                            }
+                        }
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (e: Exception) {
+            android.util.Log.w("HomeViewModel", "Unable to register NetworkCallback: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkRecoveryCallback() {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            networkCallback?.let { cm?.unregisterNetworkCallback(it) }
+            networkCallback = null
+        } catch (_: Exception) {}
+    }
+
+    fun onAppForegrounded() {
+        autoRetryAttemptCount.set(0)
+        scheduleAutoRetryPendingUploads(reason = "app_resumed", immediate = true)
+    }
+
+    fun triggerPendingAutoRetryNow() {
+        autoRetryAttemptCount.set(0)
+        scheduleAutoRetryPendingUploads(reason = "manual_trigger", immediate = true)
+    }
+
+    private suspend fun getEligibleAutoRetryDocuments(): List<DocumentEntity> {
+        val docs = try {
+            database.documentDao().getAllDocuments().first()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val pendingPassportPrefs = context.getSharedPreferences("passport_pending_targets", Context.MODE_PRIVATE)
+        val pendingUploadPrefs = context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
+        return docs.filter { doc ->
+            if (doc.isUploaded) return@filter false
+            // Passport photos saved locally ("Save Phone" without Drive) are NOT in passport_pending_targets
+            val isPassportDoc = doc.documentType.startsWith("Passport", ignoreCase = true)
+            if (isPassportDoc && !pendingPassportPrefs.contains(doc.fileName)) {
+                return@filter false
+            }
+            // Compressed PDFs saved locally (when user disabled Drive upload) are NOT in pending_upload_targets
+            val isCompressedPdf = doc.documentType.equals("Compressed PDF", ignoreCase = true)
+            if (isCompressedPdf && !pendingUploadPrefs.contains(doc.fileName)) {
+                return@filter false
+            }
+            resolveLocalFileForRetry(doc) != null
+        }
+    }
+
+    private fun resolveLocalFileForRetry(doc: DocumentEntity): File? {
+        val direct = File(doc.localFilePath)
+        if (direct.exists() && direct.length() > 0L) return direct
+        val fallback = File(context.filesDir, doc.fileName)
+        if (fallback.exists() && fallback.length() > 0L) return fallback
+        val baseName = doc.fileName.substringBeforeLast(".")
+        for (ext in listOf("pdf", "webp", "jpeg", "jpg")) {
+            val candidate = File(context.filesDir, "$baseName.$ext")
+            if (candidate.exists() && candidate.length() > 0L) return candidate
+        }
+        return null
+    }
+
+    private fun scheduleAutoRetryPendingUploads(reason: String, immediate: Boolean = false) {
+        // Never cancel an active mid-flight Drive upload; instead request a follow-up sweep right after it finishes
+        if (isAutoRetrySweeping.get()) {
+            pendingResweepRequested.set(true)
+            return
+        }
+        synchronized(autoRetryLock) {
+            if (isAutoRetrySweeping.get()) {
+                pendingResweepRequested.set(true)
+                return
+            }
+            autoRetryJob?.cancel()
+            autoRetryJob = viewModelScope.launch(Dispatchers.IO) {
+                val backoffScheduleSec = listOf(10, 25, 60, 120, 180, 300)
+                var nextImmediate = immediate
+
+                while (true) {
+                    val email = settingsRepository.googleEmail.first()
+                    if (email.isNullOrBlank()) {
+                        DriveAutoSyncScheduler.cancelPendingSync(context)
+                        _autoRetrySyncState.value = AutoRetrySyncState.Idle
+                        return@launch
+                    }
+
+                    val pendingDocs = getEligibleAutoRetryDocuments().filter { it.id !in inFlightDocIds }
+                    if (pendingDocs.isEmpty()) {
+                        if (inFlightDocIds.isEmpty()) {
+                            autoRetryAttemptCount.set(0)
+                            DriveAutoSyncScheduler.cancelPendingSync(context)
+                            _autoRetrySyncState.value = AutoRetrySyncState.Idle
+                        }
+                        return@launch
+                    }
+
+                    // Guarantee closed-app & reboot survival via OS-managed Android WorkManager
+                    DriveAutoSyncScheduler.enqueuePendingSync(context)
+
+                    if (!isInternetAvailable()) {
+                        _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(pendingDocs.size)
+                        return@launch
+                    }
+
+                    if (nextImmediate) {
+                        kotlinx.coroutines.delay(1500L)
+                        nextImmediate = false
+                    } else {
+                        val currentAttempt = autoRetryAttemptCount.get()
+                        if (currentAttempt >= backoffScheduleSec.size) {
+                            _autoRetrySyncState.value = AutoRetrySyncState.Idle
+                            return@launch
+                        }
+                        val delaySec = backoffScheduleSec[currentAttempt]
+                        val nextAttemptNumber = currentAttempt + 1
+                        for (secLeft in delaySec downTo 1) {
+                            if (!isInternetAvailable()) {
+                                _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(pendingDocs.size)
+                                return@launch
+                            }
+                            _autoRetrySyncState.value = AutoRetrySyncState.Scheduled(
+                                pendingCount = pendingDocs.size,
+                                attempt = nextAttemptNumber,
+                                nextRetryDelaySec = secLeft
+                            )
+                            kotlinx.coroutines.delay(1000L)
+                        }
+                    }
+
+                    val shouldContinueLoop = runAutoRetrySweep(reason)
+                    if (!shouldContinueLoop) {
+                        return@launch
+                    }
+                    if (pendingResweepRequested.getAndSet(false)) {
+                        nextImmediate = true
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Executes a single sequential retry sweep over all pending documents.
+     * Returns true if pending documents remain and the coordinator should schedule another backoff cycle.
+     */
+    private suspend fun runAutoRetrySweep(reason: String): Boolean {
+        if (!isAutoRetrySweeping.compareAndSet(false, true)) {
+            pendingResweepRequested.set(true)
+            return false
+        }
+        try {
+            val email = settingsRepository.googleEmail.first()
+            if (email.isNullOrBlank()) {
+                _autoRetrySyncState.value = AutoRetrySyncState.Idle
+                return false
+            }
+            val pendingDocs = getEligibleAutoRetryDocuments().filter { it.id !in inFlightDocIds }
+            if (pendingDocs.isEmpty()) {
+                autoRetryAttemptCount.set(0)
+                _autoRetrySyncState.value = AutoRetrySyncState.Idle
+                return false
+            }
+            if (!isInternetAvailable()) {
+                _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(pendingDocs.size)
+                return false
+            }
+
+            autoRetryAttemptCount.incrementAndGet()
+            var syncedInSweep = 0
+
+            for ((idx, doc) in pendingDocs.withIndex()) {
+                if (!isInternetAvailable()) {
+                    val remaining = getEligibleAutoRetryDocuments().size
+                    _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(remaining.coerceAtLeast(1))
+                    return false
+                }
+                if (!inFlightDocIds.add(doc.id)) {
+                    continue
+                }
+                try {
+                    val file = resolveLocalFileForRetry(doc) ?: continue
+                    val remainingCount = (pendingDocs.size - idx).coerceAtLeast(1)
+                    _autoRetrySyncState.value = AutoRetrySyncState.RetryingNow(
+                        pendingCount = remainingCount,
+                        activeLabel = doc.personName.ifBlank { doc.fileName }
+                    )
+
+                    val isPdf = doc.fileName.endsWith(".pdf", ignoreCase = true)
+                    val uploadFormat = if (isPdf) UploadFormat.PDF else UploadFormat.JPEG
+                    val existingQueueItem = _activeQueue.value.find { it.docId == doc.id }
+                    val queueId = existingQueueItem?.id ?: java.util.UUID.randomUUID().toString()
+
+                    if (existingQueueItem != null) {
+                        _activeQueue.update { list ->
+                            list.map { item ->
+                                if (item.id == queueId) {
+                                    item.copy(
+                                        personName = doc.personName,
+                                        documentType = doc.documentType,
+                                        status = "Auto-retrying Drive upload...",
+                                        phase = QueueItemPhase.PROCESSING,
+                                        format = uploadFormat
+                                    )
+                                } else item
+                            }
+                        }
+                    } else {
+                        _activeQueue.update {
+                            it + QueueItem(
+                                id = queueId,
+                                personName = doc.personName,
+                                documentType = doc.documentType,
+                                status = "Auto-retrying Drive upload...",
+                                phase = QueueItemPhase.PROCESSING,
+                                format = uploadFormat,
+                                docId = doc.id
+                            )
+                        }
+                    }
+
+                    val uploaded = executeBackgroundUpload(
+                        context = context,
+                        queueId = queueId,
+                        compressedFile = file,
+                        checkedPersonName = doc.personName,
+                        checkedDocumentType = doc.documentType,
+                        format = uploadFormat,
+                        existingDocId = doc.id,
+                        isAutoRetrySweep = true
+                    )
+                    if (uploaded) {
+                        syncedInSweep++
+                    }
+                } finally {
+                    inFlightDocIds.remove(doc.id)
+                }
+            }
+
+            val stillPending = getEligibleAutoRetryDocuments()
+            if (stillPending.isEmpty()) {
+                autoRetryAttemptCount.set(0)
+                DriveAutoSyncScheduler.cancelPendingSync(context)
+                _autoRetrySyncState.value = AutoRetrySyncState.Idle
+                if (syncedInSweep > 0) {
+                    postStatusMessage(
+                        "Auto-synced $syncedInSweep pending upload${if (syncedInSweep == 1) "" else "s"} to Google Drive!",
+                        StatusBannerTone.SUCCESS
+                    )
+                }
+                return false
+            } else if (!isInternetAvailable()) {
+                DriveAutoSyncScheduler.enqueuePendingSync(context)
+                _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(stillPending.size)
+                return false
+            }
+            DriveAutoSyncScheduler.enqueuePendingSync(context)
+            return true
+        } finally {
+            isAutoRetrySweeping.set(false)
+        }
     }
 
     fun setTargetSubfolder(name: String) {
@@ -1156,11 +1512,20 @@ class HomeViewModel(
         viewModelScope.launch {
             settingsRepository.setGoogleEmail(email)
             if (email == null) {
+                synchronized(autoRetryLock) {
+                    autoRetryJob?.cancel()
+                }
+                DriveAutoSyncScheduler.cancelPendingSync(context)
+                autoRetryAttemptCount.set(0)
+                _autoRetrySyncState.value = AutoRetrySyncState.Idle
                 currentSessionToken = null
                 // reset folder settings
                 settingsRepository.setDriveFolder("root", "My Drive")
                 _folderBrowserState.value = DriveFolderBrowserState()
                 _driveFilesUiState.value = DriveFilesUiState.Idle
+            } else {
+                autoRetryAttemptCount.set(0)
+                scheduleAutoRetryPendingUploads(reason = "google_email_set", immediate = true)
             }
         }
     }
@@ -1879,6 +2244,7 @@ class HomeViewModel(
             val primaryLocalFile = if ((format == UploadFormat.PDF || format == UploadFormat.BOTH) && localPdf.exists()) localPdf else localCopy
 
             // Insert locally first with exact matching path
+            var trackedInsertDocId: Int? = null
             val insertId = try {
                 val newEntity = DocumentEntity(
                     fileName = dbFileName,
@@ -1892,7 +2258,10 @@ class HomeViewModel(
                 val id = database.documentDao().insertDocument(newEntity)
                 if (id != -1L) {
                     incrementUserScannedCount()
-                    updateQueueDocId(queueId, id.toInt())
+                    val intId = id.toInt()
+                    updateQueueDocId(queueId, intId)
+                    inFlightDocIds.add(intId)
+                    trackedInsertDocId = intId
                 }
                 id
             } catch (edb: Exception) {
@@ -1903,6 +2272,7 @@ class HomeViewModel(
             updateQueueStatus(queueId, "Syncing directly...", QueueItemPhase.PROCESSING)
 
             if (email.isNullOrEmpty()) {
+                trackedInsertDocId?.let { inFlightDocIds.remove(it) }
                 postStatusMessage("Error: Please sign in to sync with Drive! Saved locally.", StatusBannerTone.WARNING)
                 updateQueueStatus(queueId, "Saved locally (Sign-In required)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
                 try { pending.compressedFile.delete() } catch (el: Exception) {}
@@ -1912,14 +2282,13 @@ class HomeViewModel(
             }
 
             var obtainedToken: String? = null
+            var shouldTriggerAutoRetry = false
             try {
                 obtainedToken = getAccessToken(context, email)
                 if (obtainedToken == null) {
-                    postStatusMessage("Failed to retrieve Google token. Saved locally.", StatusBannerTone.WARNING)
-                    updateQueueStatus(queueId, "Saved locally (Token failed)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
-                    try { pending.compressedFile.delete() } catch (el: Exception) {}
-                    pending.pageFiles?.forEach { file -> try { file.delete() } catch (e: Exception) {} }
-                    fetchDriveFiles(context)
+                    postStatusMessage("Saved locally — Drive upload will retry automatically.", StatusBannerTone.WARNING)
+                    updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                    shouldTriggerAutoRetry = true
                     return@launch
                 }
 
@@ -2002,16 +2371,18 @@ class HomeViewModel(
                     } catch (eup: Exception) {
                         eup.printStackTrace()
                     }
+                } else if (!overallSuccess) {
+                    shouldTriggerAutoRetry = true
                 }
 
                 val msg = if (overallSuccess) {
                     "Success! Saved into your Google Drive"
                 } else if (isJpgUploaded) {
-                    "Uploaded Image to Google Drive, PDF upload failed"
+                    "Uploaded Image, PDF upload failed — auto-retrying..."
                 } else if (isPdfUploaded) {
-                    "Uploaded PDF to Google Drive, Image upload failed"
+                    "Uploaded PDF, Image upload failed — auto-retrying..."
                 } else {
-                    "Saved locally (Drive Upload Failed)"
+                    "Saved locally — Drive upload will retry automatically."
                 }
                 postStatusMessage(
                     msg,
@@ -2019,7 +2390,7 @@ class HomeViewModel(
                 )
                 updateQueueStatus(
                     queueId,
-                    if (overallSuccess) "Completed" else "Saved locally (Drive fail)",
+                    if (overallSuccess) "Completed" else "Saved locally • Auto-retry scheduled",
                     if (overallSuccess) QueueItemPhase.COMPLETED else QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC
                 )
                 
@@ -2029,11 +2400,14 @@ class HomeViewModel(
                         clearStatusMessage()
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 e.printStackTrace()
-                val errMsg = "Error uploading to Drive: ${e.message}. Saved locally."
+                shouldTriggerAutoRetry = true
+                val errMsg = "Saved locally — Drive upload will retry automatically."
                 postStatusMessage(errMsg, StatusBannerTone.WARNING)
-                updateQueueStatus(queueId, "Saved locally (Drive fail)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
                 obtainedToken?.let { invalidateCachedToken(context, it) }
                 
                 viewModelScope.launch {
@@ -2043,6 +2417,7 @@ class HomeViewModel(
                     }
                 }
             } finally {
+                trackedInsertDocId?.let { inFlightDocIds.remove(it) }
                 clearProcessingIfActive()
                 try { pending.compressedFile.delete() } catch (el: Exception) {}
                 pending.pageFiles?.forEach { file ->
@@ -2050,6 +2425,10 @@ class HomeViewModel(
                 }
                 updatePublicFolderSize()
                 fetchDriveFiles(context)
+                if (shouldTriggerAutoRetry) {
+                    autoRetryAttemptCount.set(0)
+                    scheduleAutoRetryPendingUploads(reason = "direct_upload_failed", immediate = false)
+                }
             }
         }
     }
@@ -2064,14 +2443,16 @@ class HomeViewModel(
         existingDocId: Int? = null,
         pageFiles: List<File>? = null,
         customTargetSizeKb: Int? = null,
-        previousFileName: String? = null
-    ) {
+        previousFileName: String? = null,
+        isAutoRetrySweep: Boolean = false
+    ): Boolean {
         var obtainedToken: String? = null
         var finalJpgName = ""
         var finalPdfName = ""
         var oldJpgName: String? = null
         var oldPdfName: String? = null
         val activeTargetSize = (customTargetSizeKb ?: targetSizeKb.value).coerceIn(10, 10000)
+        var trackedNewDocId: Int? = null
 
         try {
             val isRetry = existingDocId != null
@@ -2108,9 +2489,13 @@ class HomeViewModel(
             val safeLocalPdf = File(context.filesDir, finalPdfName)
 
             val isPassportDocument = checkedDocumentType.startsWith("Passport", ignoreCase = true)
+            val isDirectPdfOnlyRetry = format == UploadFormat.PDF &&
+                compressedFile.exists() &&
+                compressedFile.name.endsWith(".pdf", ignoreCase = true) &&
+                (pageFiles == null || pageFiles.isEmpty())
 
-            // 1. Prepare safeLocalJpg if required
-            if (!safeLocalJpg.exists() || safeLocalJpg.length() == 0L) {
+            // 1. Prepare safeLocalJpg if required (skip redundant thumbnail recompression on PDF-only retries)
+            if (!isDirectPdfOnlyRetry && (!safeLocalJpg.exists() || safeLocalJpg.length() == 0L)) {
                 try {
                     if (isPassportDocument && compressedFile.exists()) {
                         if (compressedFile.absolutePath != safeLocalJpg.absolutePath) {
@@ -2227,6 +2612,11 @@ class HomeViewModel(
 
             if (insertId != -1L) {
                 updateQueueDocId(queueId, insertId.toInt())
+                if (existingDocId == null) {
+                    val newDocIdInt = insertId.toInt()
+                    inFlightDocIds.add(newDocIdInt)
+                    trackedNewDocId = newDocIdInt
+                }
             }
 
             updateQueueStatus(queueId, "Authorizing Google Drive...", QueueItemPhase.PROCESSING)
@@ -2238,7 +2628,7 @@ class HomeViewModel(
             if (email.isNullOrEmpty()) {
                 updateQueueStatus(queueId, "Saved locally (Sign-In required)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
                 fetchDriveFiles(context)
-                return
+                return false
             }
 
             var uploadSuccess = false
@@ -2246,26 +2636,43 @@ class HomeViewModel(
             backgroundUploadMutex.withLock {
                 obtainedToken = getAccessToken(context, email)
                 if (obtainedToken == null) {
-                    updateQueueStatus(queueId, "Saved locally (Token failed)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                    updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
                     fetchDriveFiles(context)
                     return@withLock
                 }
 
                 val pendingPassportPrefs = context.getSharedPreferences("passport_pending_targets", Context.MODE_PRIVATE)
+                val pendingUploadPrefs = context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
                 val savedPendingRaw = if (isPassportDocument) {
                     pendingPassportPrefs.getString(dbFileName, null)
-                } else null
+                } else {
+                    pendingUploadPrefs.getString(dbFileName, null)
+                }
                 val parsedPendingParts = savedPendingRaw?.split("|", limit = 2)
 
                 var uploadParentId: String
-                var resolvedPassportFolderName: String? = null
+                var resolvedCustomFolderName: String? = null
                 if (isPassportDocument) {
                     val customId = parsedPendingParts?.getOrNull(0)?.takeIf { it.isNotBlank() }
                         ?: settingsRepository.passportDriveFolderId.first()?.takeIf { it.isNotBlank() }
                     val customName = parsedPendingParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
                         ?: settingsRepository.passportDriveFolderName.first()?.takeIf { it.isNotBlank() }
                     uploadParentId = customId ?: folderId
-                    resolvedPassportFolderName = customName ?: (settingsRepository.driveFolderName.first() ?: "Root")
+                    resolvedCustomFolderName = customName ?: (settingsRepository.driveFolderName.first() ?: "Root")
+                } else if (!parsedPendingParts.isNullOrEmpty() && parsedPendingParts[0].startsWith("SUBFOLDER:")) {
+                    val subSpec = parsedPendingParts[0].removePrefix("SUBFOLDER:")
+                    val baseParentId = subSpec.substringBefore(":", folderId).ifBlank { folderId }
+                    val pendingSubName = subSpec.substringAfter(":", "").trim()
+                    uploadParentId = if (pendingSubName.isNotEmpty()) {
+                        updateQueueStatus(queueId, "Locating folder: $pendingSubName...", QueueItemPhase.PROCESSING)
+                        getCachedOrFetchSubFolder(obtainedToken!!, pendingSubName, baseParentId)
+                    } else {
+                        baseParentId
+                    }
+                    resolvedCustomFolderName = parsedPendingParts.getOrNull(1)?.takeIf { it.isNotBlank() }
+                } else if (!parsedPendingParts.isNullOrEmpty() && parsedPendingParts[0].isNotBlank()) {
+                    uploadParentId = parsedPendingParts[0]
+                    resolvedCustomFolderName = parsedPendingParts.getOrNull(1)?.takeIf { it.isNotBlank() }
                 } else {
                     uploadParentId = folderId
                     if (subFolderName.isNotEmpty()) {
@@ -2332,8 +2739,8 @@ class HomeViewModel(
                 }
 
                 val driveFolderNameStr = settingsRepository.driveFolderName.first() ?: "Root"
-                val builtDrivePath = if (isPassportDocument && resolvedPassportFolderName != null) {
-                    "My Drive/$resolvedPassportFolderName"
+                val builtDrivePath = if (resolvedCustomFolderName != null) {
+                    "My Drive/$resolvedCustomFolderName"
                 } else {
                     "My Drive/$driveFolderNameStr${if (subFolderName.isNotEmpty()) "/$subFolderName" else ""}"
                 }
@@ -2342,6 +2749,7 @@ class HomeViewModel(
                     if (isPassportDocument) {
                         pendingPassportPrefs.edit().remove(dbFileName).apply()
                     }
+                    pendingUploadPrefs.edit().remove(dbFileName).apply()
                     if (insertId != -1L) {
                         try {
                             val updatedEntity = DocumentEntity(
@@ -2363,20 +2771,32 @@ class HomeViewModel(
                     updateQueueStatus(queueId, "Completed", QueueItemPhase.COMPLETED)
                     uploadSuccess = true
                 } else {
-                    updateQueueStatus(queueId, "Saved locally (Drive fail)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                    updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
                 }
             }
 
             if (!uploadSuccess) {
-                showUploadFailedNotification(context, checkedPersonName, checkedDocumentType)
+                if (!isAutoRetrySweep) {
+                    showUploadFailedNotification(context, checkedPersonName, checkedDocumentType)
+                    autoRetryAttemptCount.set(0)
+                    scheduleAutoRetryPendingUploads(reason = "background_upload_failed", immediate = false)
+                }
             }
+            return uploadSuccess
 
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             e.printStackTrace()
-            val msg = e.message ?: "Unknown error"
-            updateQueueStatus(queueId, "Saved locally (Drive fail: ${msg.take(30)})", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
-            showUploadFailedNotification(context, checkedPersonName, checkedDocumentType)
+            updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+            if (!isAutoRetrySweep) {
+                showUploadFailedNotification(context, checkedPersonName, checkedDocumentType)
+                autoRetryAttemptCount.set(0)
+                scheduleAutoRetryPendingUploads(reason = "background_upload_exception", immediate = false)
+            }
+            return false
         } finally {
+            trackedNewDocId?.let { inFlightDocIds.remove(it) }
             if (existingDocId == null) {
                 try { compressedFile.delete() } catch (ex: Exception) {}
             }
@@ -2486,73 +2906,61 @@ class HomeViewModel(
             val toUpload = docs.filter { it.id in docIds && !it.isUploaded }
             
             for (doc in toUpload) {
+                if (!inFlightDocIds.add(doc.id)) {
+                    continue
+                }
                 launch {
-                    var file = File(doc.localFilePath)
-                    if (!file.exists()) {
-                        val fallback = File(context.filesDir, doc.fileName)
-                        if (fallback.exists()) {
-                            file = fallback
+                    try {
+                        val file = resolveLocalFileForRetry(doc)
+                        if (file == null) {
+                            android.util.Log.e("HomeViewModel", "Retry failed: file not found on disk for doc ${doc.id}: ${doc.localFilePath}")
+                            postStatusMessage("Local file missing for ${doc.personName}. Cannot retry.", StatusBannerTone.ERROR)
+                            return@launch
+                        }
+
+                        val isPdf = doc.fileName.endsWith(".pdf", ignoreCase = true)
+                        val uploadFormat = if (isPdf) UploadFormat.PDF else UploadFormat.JPEG
+                        val existingQueueItem = _activeQueue.value.find { it.docId == doc.id }
+                        val queueId = existingQueueItem?.id ?: java.util.UUID.randomUUID().toString()
+
+                        if (existingQueueItem != null) {
+                            _activeQueue.update { list ->
+                                list.map { item ->
+                                    if (item.id == queueId) {
+                                        item.copy(
+                                            personName = doc.personName,
+                                            documentType = doc.documentType,
+                                            status = "Retrying upload...",
+                                            phase = QueueItemPhase.PROCESSING,
+                                            format = uploadFormat
+                                        )
+                                    } else item
+                                }
+                            }
                         } else {
-                            val baseName = doc.fileName.substringBeforeLast(".")
-                            val fallbackJpg = File(context.filesDir, "$baseName.jpeg")
-                            val fallbackWebp = File(context.filesDir, "$baseName.webp")
-                            val fallbackPdf = File(context.filesDir, "$baseName.pdf")
-                            if (fallbackPdf.exists()) {
-                                file = fallbackPdf
-                            } else if (fallbackWebp.exists()) {
-                                file = fallbackWebp
-                            } else if (fallbackJpg.exists()) {
-                                file = fallbackJpg
-                            }
+                            _activeQueue.update { it + QueueItem(
+                                id = queueId,
+                                personName = doc.personName,
+                                documentType = doc.documentType,
+                                status = "Retrying upload...",
+                                phase = QueueItemPhase.PROCESSING,
+                                format = uploadFormat,
+                                docId = doc.id
+                            ) }
                         }
-                    }
 
-                    if (!file.exists()) {
-                        android.util.Log.e("HomeViewModel", "Retry failed: file not found on disk for doc ${doc.id}: ${doc.localFilePath}")
-                        postStatusMessage("Local file missing for ${doc.personName}. Cannot retry.", StatusBannerTone.ERROR)
-                        return@launch
-                    }
-
-                    val isPdf = doc.fileName.endsWith(".pdf", ignoreCase = true)
-                    val uploadFormat = if (isPdf) UploadFormat.PDF else UploadFormat.JPEG
-                    val existingQueueItem = _activeQueue.value.find { it.docId == doc.id }
-                    val queueId = existingQueueItem?.id ?: java.util.UUID.randomUUID().toString()
-
-                    if (existingQueueItem != null) {
-                        _activeQueue.update { list ->
-                            list.map { item ->
-                                if (item.id == queueId) {
-                                    item.copy(
-                                        personName = doc.personName,
-                                        documentType = doc.documentType,
-                                        status = "Retrying upload...",
-                                        phase = QueueItemPhase.PROCESSING,
-                                        format = uploadFormat
-                                    )
-                                } else item
-                            }
-                        }
-                    } else {
-                        _activeQueue.update { it + QueueItem(
-                            id = queueId,
-                            personName = doc.personName,
-                            documentType = doc.documentType,
-                            status = "Retrying upload...",
-                            phase = QueueItemPhase.PROCESSING,
+                        executeBackgroundUpload(
+                            context = context,
+                            queueId = queueId,
+                            compressedFile = file,
+                            checkedPersonName = doc.personName,
+                            checkedDocumentType = doc.documentType,
                             format = uploadFormat,
-                            docId = doc.id
-                        ) }
+                            existingDocId = doc.id
+                        )
+                    } finally {
+                        inFlightDocIds.remove(doc.id)
                     }
-
-                    executeBackgroundUpload(
-                        context = context,
-                        queueId = queueId,
-                        compressedFile = file,
-                        checkedPersonName = doc.personName,
-                        checkedDocumentType = doc.documentType,
-                        format = uploadFormat,
-                        existingDocId = doc.id
-                    )
                 }
             }
         }
@@ -2625,27 +3033,42 @@ class HomeViewModel(
                     if (!email.isNullOrEmpty()) {
                         updateQueueStatus(queueId, "Uploading PDF to Drive...", QueueItemPhase.PROCESSING)
                         val uploadParentId = folderId ?: driveFolderId.value
-                        
-                        val (uploaded, _) = uploadFileWithAuthRetry(
-                            context = context,
-                            email = email,
-                            initialToken = null,
-                            onStatusUpdate = { updateQueueStatus(queueId, it, QueueItemPhase.PROCESSING) }
-                        ) { token ->
-                            GoogleDriveClient.uploadFile(
-                                accessToken = token,
-                                file = safeLocalCopy,
-                                mimeType = "application/pdf",
-                                fileName = finalFileName,
-                                parentId = uploadParentId
-                            )
+
+                        isUploaded = try {
+                            val (uploaded, _) = uploadFileWithAuthRetry(
+                                context = context,
+                                email = email,
+                                initialToken = null,
+                                onStatusUpdate = { updateQueueStatus(queueId, it, QueueItemPhase.PROCESSING) }
+                            ) { token ->
+                                GoogleDriveClient.uploadFile(
+                                    accessToken = token,
+                                    file = safeLocalCopy,
+                                    mimeType = "application/pdf",
+                                    fileName = finalFileName,
+                                    parentId = uploadParentId
+                                )
+                            }
+                            uploaded
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (uploadEx: Exception) {
+                            uploadEx.printStackTrace()
+                            false
                         }
-                        isUploaded = uploaded
                     }
                     
                     val defaultDriveFolderNameStr = settingsRepository.driveFolderName.first() ?: "Root"
                     val effectiveFolderName = folderName.trim().ifEmpty { defaultDriveFolderNameStr }
+                    val effectiveMergeFolderId = folderId ?: driveFolderId.value
                     val builtDrivePath = if (isUploaded) "My Drive/$effectiveFolderName" else null
+
+                    if (!isUploaded && !email.isNullOrEmpty() && effectiveMergeFolderId.isNotBlank()) {
+                        context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(finalFileName, "$effectiveMergeFolderId|$effectiveFolderName")
+                            .apply()
+                    }
 
                     val mergedEntity = DocumentEntity(
                         fileName = finalFileName,
@@ -2663,21 +3086,26 @@ class HomeViewModel(
                     }
                     
                     val mergeSuccessPhase = if (isUploaded || email.isNullOrEmpty()) QueueItemPhase.COMPLETED else QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC
-                    val mergeStatusLabel = if (isUploaded || email.isNullOrEmpty()) "Completed - Merged successfully!" else "Saved locally (Drive fail)"
+                    val mergeStatusLabel = if (isUploaded || email.isNullOrEmpty()) "Completed - Merged successfully!" else "Saved locally • Auto-retry scheduled"
                     updateQueueStatus(queueId, mergeStatusLabel, mergeSuccessPhase)
                     postStatusMessage(
-                        if (isUploaded || email.isNullOrEmpty()) "Merged successfully!" else "Merged locally (Drive upload failed)",
+                        if (isUploaded || email.isNullOrEmpty()) "Merged successfully!" else "Merged locally — auto-retrying Google Drive upload...",
                         if (isUploaded || email.isNullOrEmpty()) StatusBannerTone.SUCCESS else StatusBannerTone.WARNING
                     )
                     updatePublicFolderSize()
                     if (isUploaded) {
                         fetchDriveFiles(context)
+                    } else if (!email.isNullOrEmpty()) {
+                        autoRetryAttemptCount.set(0)
+                        scheduleAutoRetryPendingUploads(reason = "merge_upload_failed", immediate = false)
                     }
                 } finally {
                     // BUG FIX: always clean up temp pdfFile from cacheDir to avoid cache bloat
                     try { pdfFile.delete() } catch (ed: Exception) {}
                 }
                 
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 e.printStackTrace()
                 postStatusMessage("Merge failed: ${e.message}", StatusBannerTone.ERROR)
@@ -3658,9 +4086,9 @@ class HomeViewModel(
         )
 
         val notificationBuilder = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentTitle("Upload Failed")
-            .setContentText("Failed uploading $personName's $docType. Tap to open app and retry manually.")
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("Drive Upload Queued")
+            .setContentText("Saved $personName's $docType locally — retrying automatically in background.")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
@@ -3729,27 +4157,34 @@ class HomeViewModel(
                     postProcessing("Uploading $humanDocType to Drive ($effectiveFolderName)...")
                     updateQueueStatus(queueId, "Uploading to $effectiveFolderName...", QueueItemPhase.PROCESSING)
 
-                    val (uploaded, _) = uploadFileWithAuthRetry(
-                        context = context,
-                        email = email,
-                        initialToken = null,
-                        onStatusUpdate = { statusText ->
-                            updateQueueStatus(queueId, statusText, QueueItemPhase.PROCESSING)
+                    isUploadedToDrive = try {
+                        val (uploaded, _) = uploadFileWithAuthRetry(
+                            context = context,
+                            email = email,
+                            initialToken = null,
+                            onStatusUpdate = { statusText ->
+                                updateQueueStatus(queueId, statusText, QueueItemPhase.PROCESSING)
+                            }
+                        ) { token ->
+                            GoogleDriveClient.uploadFile(
+                                accessToken = token,
+                                file = persistentFile,
+                                mimeType = "image/jpeg",
+                                fileName = finalFileName,
+                                parentId = effectiveFolderId
+                            )
                         }
-                    ) { token ->
-                        GoogleDriveClient.uploadFile(
-                            accessToken = token,
-                            file = persistentFile,
-                            mimeType = "image/jpeg",
-                            fileName = finalFileName,
-                            parentId = effectiveFolderId
-                        )
+                        uploaded
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (uploadEx: Exception) {
+                        uploadEx.printStackTrace()
+                        false
                     }
-                    isUploadedToDrive = uploaded
                 }
 
                 val builtDrivePath = if (isUploadedToDrive) "My Drive/$effectiveFolderName" else null
-                if (!isUploadedToDrive) {
+                if (uploadToDrive && !isUploadedToDrive) {
                     context.getSharedPreferences("passport_pending_targets", Context.MODE_PRIVATE)
                         .edit()
                         .putString(finalFileName, "$effectiveFolderId|$effectiveFolderName")
@@ -3789,14 +4224,18 @@ class HomeViewModel(
                         postStatusMessage("Saved locally (${finalKb} KB). Sign in with Google to upload to Drive.", StatusBannerTone.WARNING)
                         onResult(false, "Saved to phone ($finalFileName, ${finalKb} KB), but Google Drive account is not signed in.", false)
                     } else {
-                        updateQueueStatus(queueId, "Saved locally (Drive upload failed)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
-                        postStatusMessage("Saved locally (${finalKb} KB); Drive upload failed (can retry from Captures).", StatusBannerTone.WARNING)
-                        onResult(false, "Saved to phone ($finalFileName, ${finalKb} KB). Drive upload failed — you can retry from Captures.", false)
+                        updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                        postStatusMessage("Saved locally (${finalKb} KB) — Drive upload will retry automatically.", StatusBannerTone.WARNING)
+                        autoRetryAttemptCount.set(0)
+                        scheduleAutoRetryPendingUploads(reason = "passport_upload_failed", immediate = false)
+                        onResult(false, "Saved to phone ($finalFileName, ${finalKb} KB). Drive upload failed — retrying automatically in background.", false)
                     }
                 } else {
                     postStatusMessage("Saved $finalFileName (${finalKb} KB) to Documents/Dasmo Scan", StatusBannerTone.SUCCESS)
                     onResult(true, "Saved ${finalKb} KB to Documents/Dasmo Scan/$finalFileName", false)
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 e.printStackTrace()
                 if (uploadToDrive) {
@@ -3804,6 +4243,289 @@ class HomeViewModel(
                 }
                 postStatusMessage("Passport save failed: ${e.message}", StatusBannerTone.ERROR)
                 onResult(false, "Failed: ${e.localizedMessage ?: e.message ?: "Unknown error"}", false)
+            }
+        }
+    }
+
+    private fun cleanupShrinkPdfTempFile() {
+        try {
+            activeShrinkTempFile?.delete()
+        } catch (_: Exception) {}
+        activeShrinkTempFile = null
+    }
+
+    fun resetShrinkPdfState() {
+        shrinkPdfJob?.cancel()
+        shrinkPdfJob = null
+        cleanupShrinkPdfTempFile()
+        _shrinkPdfUiState.value = ShrinkPdfUiState.Idle
+    }
+
+    fun inspectExternalPdfForShrink(context: Context, uri: Uri) {
+        shrinkPdfJob?.cancel()
+        _shrinkPdfUiState.value = ShrinkPdfUiState.Inspecting
+        shrinkPdfJob = viewModelScope.launch(Dispatchers.IO) {
+            cleanupShrinkPdfTempFile()
+            try {
+                val displayName = resolveDisplayNameFromUri(context, uri)
+                val tempFile = File(context.cacheDir, "shrink_src_${System.currentTimeMillis()}.pdf")
+                val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                    tempFile.outputStream().use { output -> input.copyTo(output) }
+                    true
+                } ?: false
+
+                if (!copied || !tempFile.exists() || tempFile.length() <= 0L) {
+                    try { tempFile.delete() } catch (_: Exception) {}
+                    _shrinkPdfUiState.value = ShrinkPdfUiState.Error("Could not read the selected PDF file.")
+                    return@launch
+                }
+
+                when (val inspected = ImageProcessor.inspectPdfFile(tempFile)) {
+                    is ImageProcessor.PdfInspectResult.Ready -> {
+                        activeShrinkTempFile = tempFile
+                        _shrinkPdfUiState.value = ShrinkPdfUiState.Selected(
+                            sourceUri = uri,
+                            tempSourceFile = tempFile,
+                            displayName = displayName,
+                            originalBytes = inspected.fileSizeBytes,
+                            pageCount = inspected.pageCount
+                        )
+                    }
+                    is ImageProcessor.PdfInspectResult.Error -> {
+                        try { tempFile.delete() } catch (_: Exception) {}
+                        _shrinkPdfUiState.value = ShrinkPdfUiState.Error(inspected.message)
+                    }
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _shrinkPdfUiState.value = ShrinkPdfUiState.Error(
+                    "Unable to open PDF: ${e.localizedMessage ?: e.message ?: "Unknown error"}"
+                )
+            }
+        }
+    }
+
+    private fun resolveDisplayNameFromUri(context: Context, uri: Uri): String {
+        try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)?.trim()
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        val segment = uri.lastPathSegment?.substringAfterLast('/')?.trim()
+        return if (!segment.isNullOrBlank()) segment else "Document.pdf"
+    }
+
+    fun runShrinkExistingPdf(
+        context: Context,
+        targetSizeKb: Int,
+        autoEnhance: Boolean,
+        uploadToDrive: Boolean,
+        customOutputBaseName: String
+    ) {
+        val current = _shrinkPdfUiState.value as? ShrinkPdfUiState.Selected ?: return
+        // Transition synchronously before launching IO coroutine to prevent double-tap duplicate runs
+        _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
+            displayName = current.displayName,
+            originalBytes = current.originalBytes,
+            pageCount = current.pageCount,
+            progressFraction = 0.05f,
+            statusLabel = "Preparing ${current.pageCount} page${if (current.pageCount == 1) "" else "s"}..."
+        )
+        shrinkPdfJob = viewModelScope.launch(Dispatchers.IO) {
+            val safeTargetKb = targetSizeKb.coerceIn(15, 25_000)
+            val sanitizedBase = customOutputBaseName
+                .trim()
+                .removeSuffix(".pdf")
+                .removeSuffix(".PDF")
+                .replace(Regex("[^A-Za-z0-9._\\- ]"), "_")
+                .trim()
+                .ifEmpty { "Compressed_Document" }
+            val uniqueSuffix = java.util.UUID.randomUUID().toString().take(4)
+            val finalFileName = "${sanitizedBase}_$uniqueSuffix.pdf"
+            val outputFile = File(context.filesDir, finalFileName)
+
+            try {
+                val outcome = ImageProcessor.compressExistingPdf(
+                    context = context,
+                    sourcePdfFile = current.tempSourceFile,
+                    outputPdfFile = outputFile,
+                    targetSizeKb = safeTargetKb,
+                    autoEnhance = autoEnhance
+                ) { progress, statusText ->
+                    _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
+                        displayName = current.displayName,
+                        originalBytes = current.originalBytes,
+                        pageCount = current.pageCount,
+                        progressFraction = progress,
+                        statusLabel = statusText
+                    )
+                }
+
+                when (outcome) {
+                    is ImageProcessor.PdfShrinkOutcome.Failure -> {
+                        try { outputFile.delete() } catch (_: Exception) {}
+                        _shrinkPdfUiState.value = ShrinkPdfUiState.Error(outcome.message)
+                    }
+                    is ImageProcessor.PdfShrinkOutcome.Success -> {
+                        ImageProcessor.exportToPublicDocuments(
+                            context = context,
+                            sourceFile = outcome.outputFile,
+                            fileName = finalFileName,
+                            mimeType = "application/pdf"
+                        )
+
+                        val email = settingsRepository.googleEmail.first()
+                        val defaultFolderId = settingsRepository.driveFolderId.first().ifBlank { "root" }
+                        val defaultFolderName = settingsRepository.driveFolderName.first() ?: "My Drive"
+                        val subFolderName = targetSubfolder.value.trim()
+                        val driveFolderLabel = if (subFolderName.isNotEmpty()) {
+                            "$defaultFolderName/$subFolderName"
+                        } else {
+                            defaultFolderName
+                        }
+
+                        var isUploadedToDrive = false
+                        var resolvedParentId = defaultFolderId
+                        var subfolderResolved = subFolderName.isEmpty()
+                        val shouldAttemptDrive = uploadToDrive && !email.isNullOrBlank()
+
+                        if (shouldAttemptDrive) {
+                            _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
+                                displayName = current.displayName,
+                                originalBytes = current.originalBytes,
+                                pageCount = outcome.pageCount,
+                                progressFraction = 0.96f,
+                                statusLabel = "Uploading shrunk PDF to Google Drive..."
+                            )
+
+                            isUploadedToDrive = try {
+                                val initialToken = getAccessToken(context, email!!)
+                                if (initialToken != null) {
+                                    if (subFolderName.isNotEmpty()) {
+                                        resolvedParentId = getCachedOrFetchSubFolder(
+                                            initialToken,
+                                            subFolderName,
+                                            defaultFolderId
+                                        )
+                                        subfolderResolved = true
+                                    }
+                                    val (uploaded, _) = uploadFileWithAuthRetry(
+                                        context = context,
+                                        email = email,
+                                        initialToken = initialToken,
+                                        onStatusUpdate = { statusMsg ->
+                                            _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
+                                                displayName = current.displayName,
+                                                originalBytes = current.originalBytes,
+                                                pageCount = outcome.pageCount,
+                                                progressFraction = 0.97f,
+                                                statusLabel = statusMsg
+                                            )
+                                        }
+                                    ) { token ->
+                                        GoogleDriveClient.uploadFile(
+                                            accessToken = token,
+                                            file = outcome.outputFile,
+                                            mimeType = "application/pdf",
+                                            fileName = finalFileName,
+                                            parentId = resolvedParentId
+                                        )
+                                    }
+                                    uploaded
+                                } else {
+                                    false
+                                }
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (uploadEx: Exception) {
+                                uploadEx.printStackTrace()
+                                false
+                            }
+                        }
+
+                        if (shouldAttemptDrive && !isUploadedToDrive) {
+                            val safeSub = subFolderName.replace("|", "_")
+                            val safeLabel = driveFolderLabel.replace("|", "/")
+                            val encodedTarget = if (subfolderResolved) {
+                                "$resolvedParentId|$safeLabel"
+                            } else {
+                                "SUBFOLDER:$defaultFolderId:$safeSub|$safeLabel"
+                            }
+                            context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
+                                .edit()
+                                .putString(finalFileName, encodedTarget)
+                                .apply()
+                        }
+
+                        val entity = DocumentEntity(
+                            fileName = finalFileName,
+                            personName = sanitizedBase.replace("_", " "),
+                            documentType = "Compressed PDF",
+                            localFilePath = outcome.outputFile.absolutePath,
+                            timestamp = System.currentTimeMillis(),
+                            isUploaded = isUploadedToDrive,
+                            drivePath = if (isUploadedToDrive) "My Drive/$driveFolderLabel" else null
+                        )
+                        val insertedId = database.documentDao().insertDocument(entity)
+                        if (insertedId != -1L) {
+                            incrementUserScannedCount()
+                        }
+
+                        updatePublicFolderSize()
+                        cleanupShrinkPdfTempFile()
+
+                        if (isUploadedToDrive) {
+                            fetchDriveFiles(context)
+                        } else if (shouldAttemptDrive) {
+                            autoRetryAttemptCount.set(0)
+                            scheduleAutoRetryPendingUploads(reason = "shrink_pdf_upload_failed", immediate = false)
+                        }
+
+                        val finalKb = ((outcome.compressedBytes + 512L) / 1024L).coerceAtLeast(1L)
+                        postStatusMessage(
+                            if (isUploadedToDrive) {
+                                "Shrunk PDF to ${finalKb} KB & uploaded to Drive!"
+                            } else if (shouldAttemptDrive) {
+                                "Shrunk PDF to ${finalKb} KB — auto-uploading to Drive in background."
+                            } else {
+                                "Shrunk PDF saved (${finalKb} KB) to Documents/Dasmo Scan"
+                            },
+                            if (!shouldAttemptDrive || isUploadedToDrive) StatusBannerTone.SUCCESS else StatusBannerTone.WARNING
+                        )
+
+                        _shrinkPdfUiState.value = ShrinkPdfUiState.Completed(
+                            outputFileName = finalFileName,
+                            originalBytes = outcome.originalBytes,
+                            compressedBytes = outcome.compressedBytes,
+                            pageCount = outcome.pageCount,
+                            savedFile = outcome.outputFile,
+                            uploadRequested = shouldAttemptDrive,
+                            isUploadedToDrive = isUploadedToDrive,
+                            driveFolderLabel = driveFolderLabel
+                        )
+                    }
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _shrinkPdfUiState.value = ShrinkPdfUiState.Error(
+                    "Shrink failed: ${e.localizedMessage ?: e.message ?: "Unknown error"}"
+                )
             }
         }
     }

@@ -46,11 +46,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.room.Room
@@ -62,6 +66,8 @@ import com.example.ui.HomeViewModel
 import com.example.ui.AuthGuardScreen
 import com.example.ui.AdminDashboardScreen
 import com.example.ui.AppUser
+import com.example.ui.AutoRetrySyncState
+import com.example.ui.ShrinkPdfDialog
 import com.example.ui.UploadFormat
 import com.example.ui.theme.MyApplicationTheme
 import androidx.compose.ui.window.Dialog
@@ -100,11 +106,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        database = Room.databaseBuilder(
-            applicationContext,
-            AppDatabase::class.java,
-            "dasmo_scanner.db"
-        ).fallbackToDestructiveMigration().build()
+        database = AppDatabase.getInstance(applicationContext)
 
         settingsRepository = SettingsRepository(applicationContext)
 
@@ -344,12 +346,28 @@ fun MainScreen(
 
     val nameBeforeType by viewModel.nameBeforeType.collectAsStateWithLifecycle()
     val activeQueue by viewModel.activeQueue.collectAsStateWithLifecycle()
+    val autoRetrySyncState by viewModel.autoRetrySyncState.collectAsStateWithLifecycle()
+    val shrinkPdfUiState by viewModel.shrinkPdfUiState.collectAsStateWithLifecycle()
+    var showShrinkPdfDialog by remember { mutableStateOf(false) }
     val publicFolderSize by viewModel.publicFolderSize.collectAsStateWithLifecycle()
     val storageLimitMb by viewModel.storageLimitMb.collectAsStateWithLifecycle()
     val batchPagesPerDoc by viewModel.batchPagesPerDoc.collectAsStateWithLifecycle()
     var sessionBatchPagesPerDoc by remember(batchPagesPerDoc) { mutableIntStateOf(batchPagesPerDoc) }
     val scope = rememberCoroutineScope()
     val batchVerificationGroups by viewModel.batchVerificationGroups.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onAppForegrounded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     BackHandler(enabled = selectedDocIds.isNotEmpty() || fabMenuState == FabMenuState.EXPANDED || activeTab != AppScreenTab.DASHBOARD) {
         when {
@@ -1078,6 +1096,11 @@ fun MainScreen(
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
                     ) {
+                        AutoRetrySyncBanner(
+                            state = autoRetrySyncState,
+                            onRetryNow = { viewModel.triggerPendingAutoRetryNow() }
+                        )
+
                         // Quick Scan & Live Metrics Hero Card (3D Claymorphic Command Center)
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1201,7 +1224,95 @@ fun MainScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
+
+                                // 5. Shrink Any Existing Phone/WhatsApp PDF (Ghostscript-grade direct DCT tool)
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = Color(0xFF00BFA5).copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, Color(0xFF00BFA5).copy(alpha = 0.42f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("dashboard_shrink_pdf_button")
+                                        .clickable {
+                                            viewModel.resetShrinkPdfState()
+                                            showShrinkPdfDialog = true
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(Color(0xFF00BFA5).copy(alpha = 0.22f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Compress,
+                                                contentDescription = "Shrink Any PDF",
+                                                tint = Color(0xFF00BFA5),
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Shrink Any Phone / WhatsApp PDF",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "Compress existing large PDFs to exact 50–500 KB • No camera needed",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.ChevronRight,
+                                            contentDescription = null,
+                                            tint = Color(0xFF00BFA5),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
                             }
+                        }
+
+                        if (showShrinkPdfDialog) {
+                            val activeShrinkDriveLabel = remember(driveFolderName, targetSubfolder) {
+                                val base = driveFolderName?.ifBlank { "My Drive" } ?: "My Drive"
+                                val sub = targetSubfolder.trim()
+                                if (sub.isNotEmpty()) "$base/$sub" else base
+                            }
+                            ShrinkPdfDialog(
+                                state = shrinkPdfUiState,
+                                defaultTargetKb = targetSizeKb,
+                                defaultAutoEnhance = autoEnhanceEnabled,
+                                isGoogleSignedIn = !googleEmail.isNullOrBlank(),
+                                activeDriveFolderLabel = activeShrinkDriveLabel,
+                                onPdfPicked = { uri -> viewModel.inspectExternalPdfForShrink(context, uri) },
+                                onStartShrink = { kb, enhance, upload, baseName ->
+                                    viewModel.runShrinkExistingPdf(
+                                        context = context,
+                                        targetSizeKb = kb,
+                                        autoEnhance = enhance,
+                                        uploadToDrive = upload,
+                                        customOutputBaseName = baseName
+                                    )
+                                },
+                                onReset = { viewModel.resetShrinkPdfState() },
+                                onDismiss = {
+                                    showShrinkPdfDialog = false
+                                    viewModel.resetShrinkPdfState()
+                                }
+                            )
                         }
 
                         // Live Status & Active Session Queue (explicit StatusBannerState machine)
@@ -1927,6 +2038,11 @@ fun MainScreen(
                             matchesMode && matchesSearch
                         }
                     }
+
+                    AutoRetrySyncBanner(
+                        state = autoRetrySyncState,
+                        onRetryNow = { viewModel.triggerPendingAutoRetryNow() }
+                    )
 
                     // Header & Selection Toolbar
                     Row(
@@ -6335,3 +6451,106 @@ fun BatchVerificationDialog(
         }
     }
 }
+
+@Composable
+private fun AutoRetrySyncBanner(
+    state: AutoRetrySyncState,
+    onRetryNow: () -> Unit
+) {
+    if (state is AutoRetrySyncState.Idle) return
+
+    val (accentColor, icon, titleText, subtitleText, showRetryButton) = when (state) {
+        is AutoRetrySyncState.RetryingNow -> Tuple5(
+            Color(0xFF00C853),
+            Icons.Default.CloudSync,
+            "Auto-uploading (${state.pendingCount} pending)...",
+            "Syncing ${state.activeLabel} to Google Drive",
+            false
+        )
+        is AutoRetrySyncState.Scheduled -> Tuple5(
+            MaterialTheme.colorScheme.primary,
+            Icons.Default.Sync,
+            "Auto-retry #${state.attempt} in ${state.nextRetryDelaySec}s",
+            "${state.pendingCount} pending file${if (state.pendingCount == 1) "" else "s"} will upload automatically",
+            true
+        )
+        is AutoRetrySyncState.WaitingForNetwork -> Tuple5(
+            Color(0xFFFF9800),
+            Icons.Default.CloudOff,
+            "Waiting for internet (${state.pendingCount} queued)",
+            "Auto-uploads in background once online — even if app is closed",
+            false
+        )
+        AutoRetrySyncState.Idle -> return
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = accentColor.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .testTag("auto_retry_sync_banner")
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (state is AutoRetrySyncState.RetryingNow) {
+                CircularProgressIndicator(
+                    color = accentColor,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp)
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = titleText,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                )
+            }
+
+            if (showRetryButton) {
+                TextButton(
+                    onClick = onRetryNow,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("auto_retry_now_button")
+                ) {
+                    Text(
+                        text = "Retry Now",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+        }
+    }
+}
+
+private data class Tuple5<A, B, C, D, E>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D,
+    val fifth: E
+)
+
