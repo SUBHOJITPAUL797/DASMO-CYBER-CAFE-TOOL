@@ -1,0 +1,336 @@
+name: Android Test, Audit & Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - '.github/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Bump version and publish GitHub Release'
+        required: true
+        default: true
+        type: boolean
+      bump_type:
+        description: 'Version bump type (when auto-bumping)'
+        required: false
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+
+concurrency:
+  group: ci-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: "DASMO Cyber Cafe Tool"
+  APK_PREFIX: "dasmo-scanner"
+
+jobs:
+  test-audit-build-release:
+    name: Test, Audit, Build & Release
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name != 'push' ||
+      (!contains(github.event.head_commit.message, '[skip ci]') &&
+       !startsWith(github.event.head_commit.message, 'chore(release):'))
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine pipeline mode
+        id: mode
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.publish_release }}" == "true" ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Security & Repository Hygiene Audit
+        run: |
+          set -euo pipefail
+          echo "Checking tracked files for accidental secret commits..."
+          FORBIDDEN=$(git ls-files | grep -E '(^|/)google-services\.json$|\.jks$|\.keystore$|(^|/)\.env$' || true)
+          if [[ -n "$FORBIDDEN" ]]; then
+            echo "::error::Sensitive credential files are tracked in Git:"
+            echo "$FORBIDDEN"
+            exit 1
+          fi
+          echo "[OK] No sensitive credential files tracked in Git."
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools build-tools;36.1.0 platforms;android-36.1'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Restore Firebase config & signing keystore from secrets
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GOOGLE_SERVICES_JSON_B64" ]]; then
+            echo "::error::Missing secret GOOGLE_SERVICES_JSON_B64"
+            exit 1
+          fi
+          if [[ -z "$SIGNING_KEYSTORE_B64" ]]; then
+            echo "::error::Missing secret SIGNING_KEYSTORE_B64"
+            exit 1
+          fi
+          echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > app/google-services.json
+          echo "$SIGNING_KEYSTORE_B64" | base64 -d > "${{ runner.temp }}/release.keystore"
+          echo "[OK] Restored google-services.json and signing keystore cleanly."
+
+      - name: Run Unit Tests
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Publish Unit Test Audit Summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/*.xml"))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          total_tests = total_fail = total_err = total_skip = 0
+          lines = ["## Unit Test Results", "", "| Test Suite | Tests | Failures | Errors | Skipped |", "|---|---:|---:|---:|---:|"]
+          for f in files:
+              root = ET.parse(f).getroot()
+              name = root.attrib.get("name", os.path.basename(f))
+              t = int(root.attrib.get("tests", 0))
+              fl = int(root.attrib.get("failures", 0))
+              er = int(root.attrib.get("errors", 0))
+              sk = int(root.attrib.get("skipped", 0))
+              total_tests += t; total_fail += fl; total_err += er; total_skip += sk
+              lines.append(f"| `{name}` | {t} | {fl} | {er} | {sk} |")
+          lines.append(f"| **Total** | **{total_tests}** | **{total_fail}** | **{total_err}** | **{total_skip}** |")
+          print("\n".join(lines))
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Determine and Bump App Version (Release Mode)
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHOULD_RELEASE: ${{ steps.mode.outputs.should_release }}
+          BUMP_TYPE: ${{ inputs.bump_type || 'patch' }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          gradle_path = "app/build.gradle.kts"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          code_m = re.search(r'versionCode\s*=\s*(\d+)', content)
+          name_m = re.search(r'versionName\s*=\s*"([^"]+)"', content)
+          if not code_m or not name_m:
+              raise RuntimeError("Could not parse versionCode / versionName in app/build.gradle.kts")
+
+          curr_code = int(code_m.group(1))
+          curr_name = name_m.group(1).strip()
+          should_release = os.environ["SHOULD_RELEASE"] == "true"
+          bump_type = os.environ.get("BUMP_TYPE", "patch")
+
+          def tag_or_release_exists(ver: str) -> bool:
+              tag = f"v{ver}"
+              t_res = subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], capture_output=True)
+              if t_res.returncode == 0:
+                  return True
+              r_res = subprocess.run(["gh", "release", "view", tag], capture_output=True)
+              return r_res.returncode == 0
+
+          new_code = curr_code
+          new_name = curr_name
+          needs_bump_commit = False
+
+          if should_release and tag_or_release_exists(curr_name):
+              parts = [int(p) for p in curr_name.split(".")]
+              while len(parts) < 3:
+                  parts.append(0)
+              if bump_type == "minor":
+                  parts[1] += 1
+                  parts[2] = 0
+              else:
+                  parts[2] += 1
+              new_name = ".".join(str(p) for p in parts[:3])
+              while tag_or_release_exists(new_name):
+                  parts[2] += 1
+                  new_name = ".".join(str(p) for p in parts[:3])
+              new_code = curr_code + 1
+              updated = re.sub(r'(versionCode\s*=\s*)\d+', rf'\g<1>{new_code}', content, count=1)
+              updated = re.sub(r'(versionName\s*=\s*")[^"]+(")', rf'\g<1>{new_name}\g<2>', updated, count=1)
+              with open(gradle_path, "w", encoding="utf-8") as f:
+                  f.write(updated)
+              needs_bump_commit = True
+              print(f"Auto-bumped version: v{curr_name} ({curr_code}) -> v{new_name} ({new_code})")
+          else:
+              print(f"Using current version: v{curr_name} ({curr_code}) [needs_bump_commit={needs_bump_commit}]")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version_code={new_code}\n")
+              out.write(f"version_name={new_name}\n")
+              out.write(f"needs_bump_commit={'true' if needs_bump_commit else 'false'}\n")
+          PY
+
+      - name: Run Android Vital Lint Audit & Build Signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew lintVitalRelease assembleRelease --no-daemon
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$APK_PATH" ]]; then
+            echo "::error::Signed APK not found at $APK_PATH"
+            exit 1
+          fi
+
+      - name: Verify APK Cryptographic Signature & Package Metadata
+        id: verify
+        env:
+          EXPECTED_SHA256: ${{ secrets.EXPECTED_CERT_SHA256 }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [[ -z "$APKSIGNER" ]]; then
+            echo "::error::apksigner not found under $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          echo "Verifying APK with: $APKSIGNER"
+          VERIFY_OUT=$("$APKSIGNER" verify -v --print-certs "$APK_PATH")
+          echo "$VERIFY_OUT"
+
+          ACTUAL_SHA256=$(echo "$VERIFY_OUT" | grep -i "Signer #1 certificate SHA-256 digest:" | awk -F': ' '{print tolower($2)}' | tr -d '[:space:]')
+          EXPECTED_NORM=$(echo "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+          if [[ -z "$ACTUAL_SHA256" || "$ACTUAL_SHA256" != "$EXPECTED_NORM" ]]; then
+            echo "::error::Certificate SHA-256 mismatch! Expected=$EXPECTED_NORM Actual=$ACTUAL_SHA256"
+            exit 1
+          fi
+          echo "[OK] Cryptographic signature verified (SHA-256: $ACTUAL_SHA256)"
+
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1 || true)
+          if [[ -n "$AAPT2" ]]; then
+            BADGING=$("$AAPT2" dump badging "$APK_PATH" | head -n 1)
+            echo "APK Badging: $BADGING"
+            if [[ "$BADGING" != *"versionCode='$VERSION_CODE'"* || "$BADGING" != *"versionName='$VERSION_NAME'"* ]]; then
+              echo "::error::APK manifest version mismatch! Expected versionCode=$VERSION_CODE versionName=$VERSION_NAME"
+              exit 1
+            fi
+          fi
+
+          OUT_NAME="${APK_PREFIX}-v${VERSION_NAME}.apk"
+          OUT_APK="${{ runner.temp }}/${OUT_NAME}"
+          cp "$APK_PATH" "$OUT_APK"
+          SIZE_MB=$(python3 -c "import os; print(f'{os.path.getsize(\"$OUT_APK\") / (1024*1024):.2f}')")
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "size_mb=$SIZE_MB" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Verification Build Artifact (PR / Dry-Run)
+        if: steps.mode.outputs.should_release != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_PREFIX }}-v${{ steps.version.outputs.version_name }}-verify
+          path: |
+            ${{ steps.verify.outputs.apk_path }}
+            app/build/reports/tests/testDebugUnitTest/
+          retention-days: 7
+
+      - name: Commit Version Bump & Publish GitHub Release
+        if: steps.mode.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          NEEDS_BUMP_COMMIT: ${{ steps.version.outputs.needs_bump_commit }}
+          APK_PATH: ${{ steps.verify.outputs.apk_path }}
+          SIZE_MB: ${{ steps.verify.outputs.size_mb }}
+        run: |
+          set -euo pipefail
+          PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [[ -n "$PREV_TAG" ]]; then
+            CHANGES=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (\`%h\`)" --no-merges | grep -v "chore(release):" || true)
+          else
+            CHANGES=$(git log -n 10 --pretty=format:"- %s (\`%h\`)" --no-merges || true)
+          fi
+          if [[ -z "$CHANGES" ]]; then
+            CHANGES="- Maintenance and stability improvements."
+          fi
+
+          if [[ "$NEEDS_BUMP_COMMIT" == "true" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/build.gradle.kts
+            git commit -m "chore(release): bump version to v${VERSION_NAME} (versionCode ${VERSION_CODE}) [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+
+          export PREV_CHANGES="$CHANGES"
+          python3 - <<'PY'
+          import os
+          notes = f"""## What's New in v{os.environ['VERSION_NAME']}
+
+          ### Changes Included
+          {os.environ['PREV_CHANGES']}
+
+          ### CI/CD Audit & Verification
+          - **Unit Tests**: All unit tests passed (`testDebugUnitTest`).
+          - **Android Lint Audit**: `lintVitalRelease` passed with zero fatal issues.
+          - **APK Signature**: Verified with `apksigner` matching official release certificate (`{os.environ['SIZE_MB']} MB`).
+          - **Version**: `v{os.environ['VERSION_NAME']}` (`versionCode {os.environ['VERSION_CODE']}`).
+          """
+          out_path = os.path.join(os.environ["RUNNER_TEMP"], "release_notes.md")
+          with open(out_path, "w", encoding="utf-8") as fh:
+              fh.write(notes.strip() + "\n")
+          PY
+
+          gh release create "v${VERSION_NAME}" "$APK_PATH" \
+            --repo "${{ github.repository }}" \
+            --target main \
+            --title "v${VERSION_NAME} - Automated CI/CD Release" \
+            --notes-file "${{ runner.temp }}/release_notes.md"
+
+      - name: Cleanup Sensitive Files
+        if: always()
+        run: |
+          rm -f app/google-services.json "${{ runner.temp }}/release.keystore" "${{ runner.temp }}/release_notes.md"
