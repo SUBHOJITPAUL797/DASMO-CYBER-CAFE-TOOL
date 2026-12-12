@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Dasmo Cyber Cafe Tool</string>
+    <string name="portal_capture_picker_label">Dasmo: Size Capture</string>
 </resources>

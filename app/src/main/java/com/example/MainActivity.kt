@@ -3,6 +3,7 @@ package com.example
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.os.Bundle
 import android.os.Build
 import android.net.Uri
@@ -60,6 +61,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.room.Room
 import coil.compose.rememberAsyncImagePainter
 import com.example.data.AppDatabase
+import com.example.data.CompressionPresetSpec
 import com.example.data.DocumentEntity
 import com.example.data.SettingsRepository
 import com.example.ui.HomeViewModel
@@ -67,7 +69,10 @@ import com.example.ui.AuthGuardScreen
 import com.example.ui.AdminDashboardScreen
 import com.example.ui.AppUser
 import com.example.ui.AutoRetrySyncState
+import com.example.ui.ManagePresetsDialog
+import com.example.ui.SettingsPresetManagerSection
 import com.example.ui.ShrinkPdfDialog
+import com.example.ui.TargetSizePresetChipGroup
 import com.example.ui.UploadFormat
 import com.example.ui.theme.MyApplicationTheme
 import androidx.compose.ui.window.Dialog
@@ -263,6 +268,7 @@ fun MainScreen(
     val context = LocalContext.current
     val documents by viewModel.documents.collectAsStateWithLifecycle()
     val targetSizeKb by viewModel.targetSizeKb.collectAsStateWithLifecycle()
+    val customSizePresetsKb by viewModel.customSizePresetsKb.collectAsStateWithLifecycle()
     val passportTargetSizeKb by viewModel.passportTargetSizeKb.collectAsStateWithLifecycle()
     val imageFormat by viewModel.imageFormat.collectAsStateWithLifecycle()
     val compressionCodec by viewModel.compressionCodec.collectAsStateWithLifecycle()
@@ -317,6 +323,7 @@ fun MainScreen(
     val driveFilesError by viewModel.driveFilesError.collectAsStateWithLifecycle()
 
     var activeOverlayModal by remember { mutableStateOf<DashboardOverlayModal>(DashboardOverlayModal.None) }
+    var showManagePresetsDialog by remember { mutableStateOf(false) }
     var activeFolderPickerState by remember { mutableStateOf<ActiveFolderPickerState>(ActiveFolderPickerState.Closed) }
     val passportDriveSelection: PassportDriveSelection = if (!passportDriveFolderId.isNullOrBlank()) {
         PassportDriveSelection.CustomFolder(
@@ -1261,13 +1268,13 @@ fun MainScreen(
                                         }
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = "Shrink Any Phone / WhatsApp PDF",
+                                                text = "Shrink Any Phone / WhatsApp PDF or Image",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 fontWeight = FontWeight.ExtraBold,
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
                                             Text(
-                                                text = "Compress existing large PDFs to exact 50–500 KB • No camera needed",
+                                                text = "Compress existing PDFs & photos to exact KB • No camera needed",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -1278,6 +1285,66 @@ fun MainScreen(
                                             imageVector = Icons.Default.ChevronRight,
                                             contentDescription = null,
                                             tint = Color(0xFF00BFA5),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+
+                                // 6. Portal Direct-Size Camera & File Capture (Auto-available inside website upload pickers too)
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.40f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("dashboard_portal_size_capture_button")
+                                        .clickable {
+                                            val launchIntent = Intent(context, PortalCaptureActivity::class.java).apply {
+                                                putExtra(PortalCaptureActivity.EXTRA_STANDALONE_MODE, true)
+                                            }
+                                            context.startActivity(launchIntent)
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.AddAPhoto,
+                                                contentDescription = "Direct Size Camera Capture",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Direct-Size Camera & Portal Upload",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "Take photo or pick PDF exact to 200 KB / 2 MB • Shows in web pickers",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.ChevronRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.size(20.dp)
                                         )
                                     }
@@ -1294,17 +1361,22 @@ fun MainScreen(
                             ShrinkPdfDialog(
                                 state = shrinkPdfUiState,
                                 defaultTargetKb = targetSizeKb,
+                                customPresetsKb = customSizePresetsKb,
                                 defaultAutoEnhance = autoEnhanceEnabled,
                                 isGoogleSignedIn = !googleEmail.isNullOrBlank(),
                                 activeDriveFolderLabel = activeShrinkDriveLabel,
+                                onSaveCustomPreset = { kb ->
+                                    viewModel.addCustomSizePreset(kb)
+                                },
                                 onPdfPicked = { uri -> viewModel.inspectExternalPdfForShrink(context, uri) },
-                                onStartShrink = { kb, enhance, upload, baseName ->
+                                onStartShrink = { kb, enhance, upload, baseName, outputAsPdf ->
                                     viewModel.runShrinkExistingPdf(
                                         context = context,
                                         targetSizeKb = kb,
                                         autoEnhance = enhance,
                                         uploadToDrive = upload,
-                                        customOutputBaseName = baseName
+                                        customOutputBaseName = baseName,
+                                        outputAsPdf = outputAsPdf
                                     )
                                 },
                                 onReset = { viewModel.resetShrinkPdfState() },
@@ -1956,9 +2028,9 @@ fun MainScreen(
                                                 val mb = kb / 1024.0
                                                 val gb = mb / 1024.0
                                                 when {
-                                                    gb >= 1.0 -> "${String.format("%.2f", gb)} GB"
-                                                    mb >= 1.0 -> "${String.format("%.2f", mb)} MB"
-                                                    else -> "${String.format("%.2f", kb)} KB"
+                                                    gb >= 1.0 -> "${String.format(Locale.US, "%.2f", gb)} GB"
+                                                    mb >= 1.0 -> "${String.format(Locale.US, "%.2f", mb)} MB"
+                                                    else -> "${String.format(Locale.US, "%.2f", kb)} KB"
                                                 }
                                             },
                                             style = MaterialTheme.typography.titleLarge,
@@ -2274,13 +2346,14 @@ fun MainScreen(
                             viewModel.resetPassportDriveFolder()
                         },
                         passportTargetSizeKb = passportTargetSizeKb,
+                        customPresetsKb = customSizePresetsKb,
                         onUpdatePassportTargetSizeKb = { sizeKb ->
                             viewModel.updatePassportTargetSizeKb(sizeKb)
                         },
                         onChooseDriveFolder = {
                             activeFolderPickerState = ActiveFolderPickerState.Open(FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER)
                         },
-                        onSaveAndUploadPassport = { tempFile, clientName, isPrintSheet, uploadToDrive, onResult ->
+                        onSaveAndUploadPassport = { tempFile, clientName, isPrintSheet, copyCount, uploadToDrive, onResult ->
                             viewModel.saveAndUploadPassportPhoto(
                                 context = context,
                                 sourceTempFile = tempFile,
@@ -2289,6 +2362,7 @@ fun MainScreen(
                                 targetFolderId = passportDriveTarget.folderId,
                                 targetFolderName = passportDriveTarget.folderName,
                                 uploadToDrive = uploadToDrive,
+                                sheetPhotoCount = copyCount,
                                 onResult = onResult
                             )
                         }
@@ -2892,9 +2966,9 @@ fun MainScreen(
                                         val mb = kb / 1024.0
                                         val gb = mb / 1024.0
                                         val sizeText = when {
-                                            gb >= 1.0 -> "${String.format("%.2f", gb)} GB"
-                                            mb >= 1.0 -> "${String.format("%.2f", mb)} MB"
-                                            else -> "${String.format("%.2f", kb)} KB"
+                                            gb >= 1.0 -> "${String.format(Locale.US, "%.2f", gb)} GB"
+                                            mb >= 1.0 -> "${String.format(Locale.US, "%.2f", mb)} MB"
+                                            else -> "${String.format(Locale.US, "%.2f", kb)} KB"
                                         }
                                         Text(
                                             text = "Dasmo Scan folder size: $sizeText",
@@ -3088,9 +3162,9 @@ fun MainScreen(
                                     val mb = kb / 1024.0
                                     val gb = mb / 1024.0
                                     when {
-                                        gb >= 1.0 -> "${String.format("%.2f", gb)} GB"
-                                        mb >= 1.0 -> "${String.format("%.2f", mb)} MB"
-                                        else -> "${String.format("%.2f", kb)} KB"
+                                        gb >= 1.0 -> "${String.format(Locale.US, "%.2f", gb)} GB"
+                                        mb >= 1.0 -> "${String.format(Locale.US, "%.2f", mb)} MB"
+                                        else -> "${String.format(Locale.US, "%.2f", kb)} KB"
                                     }
                                 }
 
@@ -3277,7 +3351,7 @@ fun MainScreen(
 
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                                // Target Size Selector
+                                // Target Size Selector & Customizable Presets
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -3290,11 +3364,28 @@ fun MainScreen(
                                     Button(
                                         onClick = { activeOverlayModal = DashboardOverlayModal.SizeDialog(targetSizeKb.toString()) },
                                         shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                        modifier = Modifier.minimumInteractiveComponentSize()
                                     ) {
-                                        Text("Change Size")
+                                        Text("Custom KB")
                                     }
                                 }
+
+                                SettingsPresetManagerSection(
+                                    presetsKb = customSizePresetsKb,
+                                    currentTargetKb = targetSizeKb,
+                                    onSelectTargetKb = { kb -> viewModel.updateTargetSize(kb) },
+                                    onAddPreset = { kb, onRes ->
+                                        viewModel.addCustomSizePreset(kb, alsoSelectAsTarget = false, onResult = onRes)
+                                    },
+                                    onRemovePreset = { kb, onRes ->
+                                        viewModel.removeCustomSizePreset(kb, onResult = onRes)
+                                    },
+                                    onReplacePreset = { oldKb, newKb, onRes ->
+                                        viewModel.replaceCustomSizePreset(oldKb, newKb, alsoSelectIfWasTarget = true, onResult = onRes)
+                                    },
+                                    onResetDefaults = { viewModel.resetCustomSizePresets() }
+                                )
 
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
@@ -3487,22 +3578,80 @@ fun MainScreen(
     val activeSizeDialog = activeOverlayModal as? DashboardOverlayModal.SizeDialog
     if (activeSizeDialog != null) {
         val parsedRaw = activeSizeDialog.sizeInput.toIntOrNull()
+        val isValidRange = parsedRaw != null &&
+            parsedRaw in CompressionPresetSpec.MIN_PRESET_KB..CompressionPresetSpec.MAX_PRESET_KB
+        val canSaveAsPreset = isValidRange &&
+            parsedRaw !in customSizePresetsKb &&
+            customSizePresetsKb.size < CompressionPresetSpec.MAX_PRESET_COUNT
+
         AlertDialog(
             onDismissRequest = { activeOverlayModal = DashboardOverlayModal.None },
-            title = { Text("Set Target Output Size") },
+            title = { Text("Set Target Output Size", fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "1-Tap Presets",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        TextButton(
+                            onClick = { showManagePresetsDialog = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("size_dialog_manage_presets_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Edit Presets", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    TargetSizePresetChipGroup(
+                        presetsKb = customSizePresetsKb,
+                        selectedKb = parsedRaw,
+                        onSelectPreset = { presetKb ->
+                            viewModel.updateTargetSize(presetKb)
+                            activeOverlayModal = DashboardOverlayModal.None
+                        },
+                        wrapRows = true,
+                        tagPrefix = "size_dialog_preset"
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
                     OutlinedTextField(
                         value = activeSizeDialog.sizeInput,
                         onValueChange = { input ->
                             val digits = input.filter { char -> char.isDigit() }.take(5)
                             activeOverlayModal = activeSizeDialog.copy(sizeInput = digits)
                         },
-                        label = { Text("Size in KB (10 - 10,000)") },
+                        label = {
+                            Text("Or Enter Custom KB (${CompressionPresetSpec.MIN_PRESET_KB} - ${CompressionPresetSpec.MAX_PRESET_KB})")
+                        },
+                        suffix = { Text("KB", fontWeight = FontWeight.Bold) },
                         singleLine = true,
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
                             keyboardType = androidx.compose.ui.text.input.KeyboardType.Number
                         ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("size_dialog_custom_kb_input"),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = MaterialTheme.colorScheme.onSurface,
                             unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -3513,9 +3662,33 @@ fun MainScreen(
                             cursorColor = MaterialTheme.colorScheme.primary
                         )
                     )
-                    if (parsedRaw == null || parsedRaw !in 10..10000) {
+
+                    val savablePresetKb = if (canSaveAsPreset) parsedRaw else null
+                    if (savablePresetKb != null) {
+                        FilledTonalButton(
+                            onClick = {
+                                viewModel.addCustomSizePreset(savablePresetKb, alsoSelectAsTarget = true)
+                                activeOverlayModal = DashboardOverlayModal.None
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("size_dialog_save_preset_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Save $savablePresetKb KB as Preset & Apply", fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    if (!isValidRange && parsedRaw != null) {
                         Text(
-                            text = "Values outside 10–10,000 KB will be clamped automatically.",
+                            text = "Values outside ${CompressionPresetSpec.MIN_PRESET_KB}–${CompressionPresetSpec.MAX_PRESET_KB} KB will be clamped automatically.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -3527,7 +3700,12 @@ fun MainScreen(
                     enabled = parsedRaw != null && parsedRaw > 0,
                     onClick = {
                         parsedRaw?.let { size ->
-                            viewModel.updateTargetSize(size.coerceIn(10, 10000))
+                            viewModel.updateTargetSize(
+                                size.coerceIn(
+                                    CompressionPresetSpec.MIN_PRESET_KB,
+                                    CompressionPresetSpec.MAX_PRESET_KB
+                                )
+                            )
                         }
                         activeOverlayModal = DashboardOverlayModal.None
                     }
@@ -3540,6 +3718,25 @@ fun MainScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    if (showManagePresetsDialog) {
+        ManagePresetsDialog(
+            presetsKb = customSizePresetsKb,
+            currentTargetKb = targetSizeKb,
+            onSelectTargetKb = { kb -> viewModel.updateTargetSize(kb) },
+            onAddPreset = { kb, onRes ->
+                viewModel.addCustomSizePreset(kb, alsoSelectAsTarget = false, onResult = onRes)
+            },
+            onRemovePreset = { kb, onRes ->
+                viewModel.removeCustomSizePreset(kb, onResult = onRes)
+            },
+            onReplacePreset = { oldKb, newKb, onRes ->
+                viewModel.replaceCustomSizePreset(oldKb, newKb, alsoSelectIfWasTarget = true, onResult = onRes)
+            },
+            onResetDefaults = { viewModel.resetCustomSizePresets() },
+            onDismiss = { showManagePresetsDialog = false }
         )
     }
 
@@ -3582,10 +3779,18 @@ fun MainScreen(
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "If you want to edit the target size for this subfolder, change it below:",
+                        text = "Pick a preset or edit the target size for this subfolder:",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TargetSizePresetChipGroup(
+                        presetsKb = customSizePresetsKb,
+                        selectedKb = sizeInput.toIntOrNull(),
+                        onSelectPreset = { kb -> sizeInput = kb.toString() },
+                        wrapRows = true,
+                        tagPrefix = "verify_target_preset"
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedTextField(
@@ -3626,7 +3831,8 @@ fun MainScreen(
                     }
                     Button(
                         onClick = {
-                            val clampedSize = (sizeInput.toIntOrNull() ?: targetSizeKb).coerceIn(10, 10000)
+                            val clampedSize = (sizeInput.toIntOrNull() ?: targetSizeKb)
+                                .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
                             viewModel.updateTargetSize(clampedSize)
                             scanFlowModalState = ScanFlowModalState.None
                             executeScanAction(pendingAction)
@@ -3678,6 +3884,17 @@ fun MainScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    TargetSizePresetChipGroup(
+                        presetsKb = customSizePresetsKb,
+                        selectedKb = currentMergeDialog.targetSizeKb.toIntOrNull(),
+                        onSelectPreset = { kb ->
+                            activeOverlayModal = activeMergeModal.copy(
+                                mergeState = currentMergeDialog.copy(targetSizeKb = kb.toString())
+                            )
+                        },
+                        wrapRows = true,
+                        tagPrefix = "merge_preset"
+                    )
                     OutlinedTextField(
                         value = currentMergeDialog.targetSizeKb,
                         onValueChange = { input ->
@@ -3688,6 +3905,7 @@ fun MainScreen(
                             )
                         },
                         label = { Text("Target Size (KB)") },
+                        suffix = { Text("KB", fontWeight = FontWeight.Bold) },
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -3720,7 +3938,8 @@ fun MainScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    val finalSize = (currentMergeDialog.targetSizeKb.toIntOrNull() ?: targetSizeKb).coerceIn(10, 10000)
+                    val finalSize = (currentMergeDialog.targetSizeKb.toIntOrNull() ?: targetSizeKb)
+                        .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
                     viewModel.mergeDocumentsToPdf(
                         context = context,
                         docIds = selectedDocIds,
@@ -4389,12 +4608,16 @@ fun MainScreen(
 
     if (pendingDoc != null) {
         val doc = pendingDoc!!
-        var tempPersonName by remember(doc) { mutableStateOf(doc.initialPersonName) }
+        var tempPersonName by remember(doc) {
+            mutableStateOf(
+                if (doc.initialPersonName.equals("Unknown", ignoreCase = true)) "" else doc.initialPersonName
+            )
+        }
         var tempDocumentType by remember(doc) { mutableStateOf(doc.initialDocumentType) }
         var tempUploadFormat by remember(doc) { mutableStateOf(doc.initialFormat) }
         var tempTargetSize by remember(doc) { mutableStateOf(targetSizeKb.toString()) }
 
-        val presets = remember { listOf("Aadhaar Card", "PAN Card", "Voter ID", "Passport", "Driving License", "Marksheet", "Ration Card") }
+        val presets = remember { com.example.data.LocalDocumentOcrParser.QUICK_DOCUMENT_CATEGORIES }
 
         AlertDialog(
             onDismissRequest = { viewModel.cancelPendingDocument(tempUploadFormat) },
@@ -4666,28 +4889,34 @@ fun MainScreen(
                         )
                     )
 
-                    val sizePresets = remember { listOf(50, 90, 100, 200, 500, 2000) }
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                    TargetSizePresetChipGroup(
+                        presetsKb = customSizePresetsKb,
+                        selectedKb = tempTargetSize.toIntOrNull(),
+                        onSelectPreset = { presetSize -> tempTargetSize = presetSize.toString() },
+                        wrapRows = false,
+                        tagPrefix = "confirm_preset"
+                    )
+
+                    val typedConfirmKb = tempTargetSize.toIntOrNull()
+                    if (typedConfirmKb != null &&
+                        typedConfirmKb in CompressionPresetSpec.MIN_PRESET_KB..CompressionPresetSpec.MAX_PRESET_KB &&
+                        typedConfirmKb !in customSizePresetsKb &&
+                        customSizePresetsKb.size < CompressionPresetSpec.MAX_PRESET_COUNT
                     ) {
-                        items(sizePresets.size) { index ->
-                            val presetSize = sizePresets[index]
-                            val isSelected = tempTargetSize == presetSize.toString()
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                border = if (isSelected) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier.clickable { tempTargetSize = presetSize.toString() }
-                            ) {
-                                Text(
-                                    text = "${presetSize} KB",
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                        TextButton(
+                            onClick = { viewModel.addCustomSizePreset(typedConfirmKb) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("confirm_save_preset_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Save $typedConfirmKb KB to Presets", fontWeight = FontWeight.SemiBold)
                         }
                     }
 
@@ -4739,17 +4968,19 @@ fun MainScreen(
                             Spacer(modifier = Modifier.height(2.dp))
                             val displayPersonName = tempPersonName.trim().ifEmpty { "Client_xxxxx" }
                             val displayDocumentType = tempDocumentType.trim().ifEmpty { "Document" }
-                            val displayBaseName = if (nameBeforeType) {
-                                "${displayPersonName.replace(" ", "_")}_${displayDocumentType.replace(" ", "_")}"
-                            } else {
-                                "${displayDocumentType.replace(" ", "_")}_${displayPersonName.replace(" ", "_")}"
-                            }
+                            val displayBaseName = com.example.data.LocalDocumentOcrParser.buildLocalFileNameBase(
+                                personName = displayPersonName,
+                                documentType = displayDocumentType,
+                                nameBeforeType = nameBeforeType
+                            )
                             val fileExt = when (tempUploadFormat) {
                                 UploadFormat.PDF -> ".pdf"
                                 UploadFormat.JPEG -> ".jpeg"
                                 UploadFormat.BOTH -> ".jpeg + .pdf"
                             }
-                            val parsedSize = tempTargetSize.toIntOrNull()?.coerceIn(10, 10000) ?: targetSizeKb
+                            val parsedSize = tempTargetSize.toIntOrNull()
+                                ?.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+                                ?: targetSizeKb
                             Text(
                                 "$displayBaseName$fileExt (Max: ${parsedSize} KB)",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -4761,7 +4992,9 @@ fun MainScreen(
                 }
             },
             confirmButton = {
-                val finalTargetSize = tempTargetSize.toIntOrNull()?.coerceIn(10, 10000) ?: targetSizeKb
+                val finalTargetSize = tempTargetSize.toIntOrNull()
+                    ?.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+                    ?: targetSizeKb
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -5390,8 +5623,10 @@ fun MainScreen(
             },
             text = {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                 ) {
                     OutlinedTextField(
                         value = currentEditDialog.personName,
@@ -5414,9 +5649,56 @@ fun MainScreen(
                             )
                         },
                         label = { Text("Document Type") },
-                        placeholder = { Text("e.g., Passport, Invoice") },
+                        placeholder = { Text("e.g., Birth Certificate, Invoice, Passport") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
+                    )
+
+                    val editPresets = remember { com.example.data.LocalDocumentOcrParser.QUICK_DOCUMENT_CATEGORIES }
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(editPresets.size) { idx ->
+                            val preset = editPresets[idx]
+                            val isSelected = currentEditDialog.docType.equals(preset, ignoreCase = true)
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                border = if (isSelected) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .clickable {
+                                        activeOverlayModal = activeEditModal.copy(
+                                            editState = currentEditDialog.copy(docType = preset)
+                                        )
+                                    }
+                            ) {
+                                Text(
+                                    text = preset,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    val editPreviewBase = com.example.data.LocalDocumentOcrParser.buildLocalFileNameBase(
+                        personName = currentEditDialog.personName.trim().ifEmpty { "Client_xxxxx" },
+                        documentType = currentEditDialog.docType.trim().ifEmpty { "Document" },
+                        nameBeforeType = nameBeforeType
+                    )
+                    val editPreviewExt = when (currentEditDialog.format) {
+                        com.example.ui.UploadFormat.PDF -> ".pdf"
+                        com.example.ui.UploadFormat.JPEG -> ".jpeg"
+                        com.example.ui.UploadFormat.BOTH -> ".jpeg + .pdf"
+                    }
+                    Text(
+                        text = "Filename: $editPreviewBase$editPreviewExt",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
                     )
 
                     Text(

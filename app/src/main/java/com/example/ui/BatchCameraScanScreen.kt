@@ -42,7 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -78,12 +78,26 @@ fun BatchCameraScanScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
 
-    // Enforce locked portrait orientation so phone rotation is OFF during scanning
+    var imageCapture: ImageCapture? by remember { mutableStateOf(null) }
+    var camera: Camera? by remember { mutableStateOf(null) }
+    var isCameraDisposed by remember { mutableStateOf(false) }
+
+    // Enforce locked portrait orientation & guarantee CameraX + torch cleanup on exit
     DisposableEffect(Unit) {
         val activity = context.findActivity()
         val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         onDispose {
+            isCameraDisposed = true
+            try {
+                camera?.cameraControl?.enableTorch(false)
+            } catch (_: Exception) {}
+            val future = ProcessCameraProvider.getInstance(context)
+            future.addListener({
+                try {
+                    future.get().unbindAll()
+                } catch (_: Exception) {}
+            }, ContextCompat.getMainExecutor(context))
             activity?.requestedOrientation = originalOrientation
         }
     }
@@ -146,9 +160,6 @@ fun BatchCameraScanScreen(
         }
     }
 
-    var imageCapture: ImageCapture? by remember { mutableStateOf(null) }
-    var camera: Camera? by remember { mutableStateOf(null) }
-
     fun triggerVibration() {
         try {
             val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
@@ -181,18 +192,27 @@ fun BatchCameraScanScreen(
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                     coroutineScope.launch(Dispatchers.IO) {
-                        // Fix orientation and normalize to upright portrait
-                        val fixedFile = ImageProcessor.fixFileOrientation(photoFile)
-                        val uri = Uri.fromFile(fixedFile)
-                        withContext(Dispatchers.Main) {
-                            capturedPageFiles.add(fixedFile)
-                            capturedPageUris.add(uri)
-                            shutterState = ShutterCaptureState.IDLE
+                        try {
+                            // Fix orientation and normalize to upright portrait
+                            val fixedFile = ImageProcessor.fixFileOrientation(photoFile)
+                            val uri = Uri.fromFile(fixedFile)
+                            withContext(Dispatchers.Main) {
+                                capturedPageFiles.add(fixedFile)
+                                capturedPageUris.add(uri)
+                                shutterState = ShutterCaptureState.IDLE
+                            }
+                        } catch (t: Throwable) {
+                            t.printStackTrace()
+                            try { photoFile.delete() } catch (_: Exception) {}
+                            withContext(Dispatchers.Main) {
+                                shutterState = ShutterCaptureState.IDLE
+                            }
                         }
                     }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
+                    try { photoFile.delete() } catch (_: Exception) {}
                     shutterState = ShutterCaptureState.IDLE
                     Toast.makeText(context, "Capture failed: ${exception.message}", Toast.LENGTH_SHORT).show()
                 }
@@ -218,7 +238,12 @@ fun BatchCameraScanScreen(
 
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener({
-                    val cameraProvider = cameraProviderFuture.get()
+                    if (isCameraDisposed) return@addListener
+                    val cameraProvider = try {
+                        cameraProviderFuture.get()
+                    } catch (_: Exception) {
+                        return@addListener
+                    }
 
                     val preview = Preview.Builder().build().also {
                         it.setSurfaceProvider(previewView.surfaceProvider)
@@ -318,7 +343,8 @@ fun BatchCameraScanScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 40.dp, start = 16.dp, end = 16.dp)
+                .statusBarsPadding()
+                .padding(top = 12.dp, start = 16.dp, end = 16.dp)
                 .align(Alignment.TopCenter),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -332,7 +358,7 @@ fun BatchCameraScanScreen(
                     onDismiss()
                 },
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .background(Color.Black.copy(alpha = 0.5f), CircleShape)
             ) {
                 Icon(
@@ -373,7 +399,7 @@ fun BatchCameraScanScreen(
                 IconButton(
                     onClick = { showGridOverlay = !showGridOverlay },
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .background(
                             if (showGridOverlay) Color(0xFF00E676).copy(alpha = 0.3f) else Color.Black.copy(alpha = 0.5f),
                             CircleShape
@@ -403,7 +429,7 @@ fun BatchCameraScanScreen(
                         }
                     },
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .background(Color.Black.copy(alpha = 0.5f), CircleShape)
                 ) {
                     Icon(
@@ -425,6 +451,7 @@ fun BatchCameraScanScreen(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .background(Color.Black.copy(alpha = 0.85f))
+                .navigationBarsPadding()
                 .padding(vertical = 12.dp, horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -675,6 +702,8 @@ fun BatchCameraScanScreen(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)
                             .wrapContentHeight()
+                            .navigationBarsPadding()
+                            .imePadding()
                             .padding(vertical = 16.dp),
                         shape = RoundedCornerShape(24.dp),
                         color = MaterialTheme.colorScheme.surface,
@@ -694,7 +723,7 @@ fun BatchCameraScanScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text("Pages Per Document", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                IconButton(onClick = { overlayState = BatchCameraOverlayState.None }, modifier = Modifier.size(32.dp)) {
+                                IconButton(onClick = { overlayState = BatchCameraOverlayState.None }, modifier = Modifier.size(48.dp)) {
                                     Icon(Icons.Default.Close, contentDescription = "Close", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -837,7 +866,7 @@ fun BatchCameraScanScreen(
                         }
                     },
                     text = {
-                        Box(modifier = Modifier.height(360.dp)) {
+                        Box(modifier = Modifier.heightIn(min = 180.dp, max = 360.dp)) {
                             if (capturedPageUris.isEmpty()) {
                                 Text("No pages snapped yet.", modifier = Modifier.align(Alignment.Center))
                             } else {

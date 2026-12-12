@@ -30,6 +30,12 @@ class SettingsRepository(private val context: Context) {
     private val PASSPORT_TARGET_SIZE_KB = intPreferencesKey("passport_target_size_kb")
     private val PASSPORT_DRIVE_FOLDER_ID = stringPreferencesKey("passport_drive_folder_id")
     private val PASSPORT_DRIVE_FOLDER_NAME = stringPreferencesKey("passport_drive_folder_name")
+    private val CUSTOM_SIZE_PRESETS_KB = stringPreferencesKey("custom_size_presets_kb")
+
+    val customSizePresetsKb: Flow<List<Int>> = context.dataStore.data
+        .map { preferences ->
+            CompressionPresetSpec.parseStoredPresets(preferences[CUSTOM_SIZE_PRESETS_KB])
+        }
 
     val passportTargetSizeKb: Flow<Int> = context.dataStore.data
         .map { preferences ->
@@ -216,6 +222,57 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { preferences ->
             preferences.remove(PASSPORT_DRIVE_FOLDER_ID)
             preferences.remove(PASSPORT_DRIVE_FOLDER_NAME)
+        }
+    }
+
+    suspend fun addCustomSizePreset(sizeKb: Int): PresetMutationResult {
+        var result = PresetMutationResult(
+            presets = CompressionPresetSpec.DEFAULT_PRESETS_KB,
+            status = PresetMutationStatus.SUCCESS
+        )
+        context.dataStore.edit { preferences ->
+            val current = CompressionPresetSpec.parseStoredPresets(preferences[CUSTOM_SIZE_PRESETS_KB])
+            result = CompressionPresetSpec.addPreset(current, sizeKb)
+            if (result.status == PresetMutationStatus.SUCCESS) {
+                preferences[CUSTOM_SIZE_PRESETS_KB] = CompressionPresetSpec.serializePresets(result.presets)
+            }
+        }
+        return result
+    }
+
+    suspend fun removeCustomSizePreset(sizeKb: Int): PresetMutationResult {
+        var result = PresetMutationResult(
+            presets = CompressionPresetSpec.DEFAULT_PRESETS_KB,
+            status = PresetMutationStatus.SUCCESS
+        )
+        context.dataStore.edit { preferences ->
+            val current = CompressionPresetSpec.parseStoredPresets(preferences[CUSTOM_SIZE_PRESETS_KB])
+            result = CompressionPresetSpec.removePreset(current, sizeKb)
+            if (result.status == PresetMutationStatus.SUCCESS) {
+                preferences[CUSTOM_SIZE_PRESETS_KB] = CompressionPresetSpec.serializePresets(result.presets)
+            }
+        }
+        return result
+    }
+
+    suspend fun replaceCustomSizePreset(oldKb: Int, newKb: Int): PresetMutationResult {
+        var result = PresetMutationResult(
+            presets = CompressionPresetSpec.DEFAULT_PRESETS_KB,
+            status = PresetMutationStatus.SUCCESS
+        )
+        context.dataStore.edit { preferences ->
+            val current = CompressionPresetSpec.parseStoredPresets(preferences[CUSTOM_SIZE_PRESETS_KB])
+            result = CompressionPresetSpec.replacePreset(current, oldKb, newKb)
+            if (result.status == PresetMutationStatus.SUCCESS) {
+                preferences[CUSTOM_SIZE_PRESETS_KB] = CompressionPresetSpec.serializePresets(result.presets)
+            }
+        }
+        return result
+    }
+
+    suspend fun resetCustomSizePresets() {
+        context.dataStore.edit { preferences ->
+            preferences.remove(CUSTOM_SIZE_PRESETS_KB)
         }
     }
 }

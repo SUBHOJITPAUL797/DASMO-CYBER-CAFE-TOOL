@@ -68,7 +68,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -93,6 +93,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import com.example.data.CompressionPresetSpec
+import com.example.data.PassportSheetLayoutSpec
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -222,6 +224,11 @@ private sealed interface NameDateStampState {
     ) : NameDateStampState
 }
 
+private enum class PassportOutputMode {
+    SINGLE,
+    GRID_SHEET
+}
+
 private enum class PrintSheetCopyCount(
     val count: Int,
     val cols: Int,
@@ -229,6 +236,7 @@ private enum class PrintSheetCopyCount(
     val shortLabel: String
 ) {
     FOUR(4, 2, 2, "4 Photos"),
+    FIVE(5, 3, 2, "5 Photos"),
     SIX(6, 3, 2, "6 Photos"),
     EIGHT(8, 4, 2, "8 Photos")
 }
@@ -246,6 +254,7 @@ private sealed interface PassportModalState {
         val shutterState: ShutterCaptureState = ShutterCaptureState.IDLE
     ) : PassportModalState
     data class CustomCompressionDialog(val sizeInput: String) : PassportModalState
+    data object SinglePreviewDialog : PassportModalState
     data class SheetPreviewDialog(
         val copyCount: PrintSheetCopyCount,
         val cutMarksState: PrintSheetCutMarksState
@@ -287,15 +296,17 @@ fun PassportPhotoScreen(
     isCustomDriveFolder: Boolean = false,
     onResetDriveFolderToDefault: () -> Unit = {},
     passportTargetSizeKb: Int = 0,
+    customPresetsKb: List<Int> = CompressionPresetSpec.DEFAULT_PRESETS_KB,
     onUpdatePassportTargetSizeKb: (Int) -> Unit = {},
     onChooseDriveFolder: () -> Unit = {},
     onSaveAndUploadPassport: (
         tempFile: File,
         clientName: String,
         isPrintSheet: Boolean,
+        copyCount: Int,
         uploadToDrive: Boolean,
         onResult: (Boolean, String, Boolean) -> Unit
-    ) -> Unit = { tempFile, _, _, _, onResult ->
+    ) -> Unit = { tempFile, _, _, _, _, onResult ->
         onResult(true, "Saved ${tempFile.name}", false)
     }
 ) {
@@ -323,7 +334,8 @@ fun PassportPhotoScreen(
     var clientNameInput by remember { mutableStateOf("") }
     var lightingConfig by remember { mutableStateOf(PortraitLightingConfig()) }
     var stampState by remember { mutableStateOf<NameDateStampState>(NameDateStampState.Off) }
-    var sheetCopyCount by remember { mutableStateOf(PrintSheetCopyCount.EIGHT) }
+    var outputMode by remember { mutableStateOf(PassportOutputMode.SINGLE) }
+    var sheetCopyCount by remember { mutableStateOf(PrintSheetCopyCount.SIX) }
     var sheetCutMarksState by remember { mutableStateOf(PrintSheetCutMarksState.ENABLED) }
     var estimatedSingleKb by remember { mutableStateOf<Int?>(null) }
 
@@ -348,6 +360,14 @@ fun PassportPhotoScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    DisposableEffect(Unit) {
+        onDispose {
+            originalBitmap = null
+            rawSegmentationMask = null
+            cutoutForegroundBitmap = null
+        }
+    }
+
     fun loadNewBitmapIntoStudio(bitmap: Bitmap?, autoRemoveBackground: Boolean = true) {
         if (bitmap == null) {
             studioOperation = PassportStudioOperation.Idle
@@ -366,12 +386,19 @@ fun PassportPhotoScreen(
         if (autoRemoveBackground) {
             studioOperation = PassportStudioOperation.SegmentingBackground
             scope.launch {
-                val (mask, cutout) = withContext(Dispatchers.Default) {
-                    val computedMask = runMlKitSegmentationMask(bitmap)
-                    val computedCutout = if (computedMask != null) {
-                        buildHaloFreeForegroundCutout(bitmap, computedMask, edgeCleanMode)
-                    } else null
-                    computedMask to computedCutout
+                val (mask, cutout) = try {
+                    withContext(Dispatchers.Default) {
+                        val computedMask = runMlKitSegmentationMask(bitmap)
+                        val computedCutout = if (computedMask != null) {
+                            buildHaloFreeForegroundCutout(bitmap, computedMask, edgeCleanMode)
+                        } else null
+                        computedMask to computedCutout
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    null to null
                 }
                 if (photoSessionGeneration == activeGen) {
                     rawSegmentationMask = mask
@@ -396,7 +423,7 @@ fun PassportPhotoScreen(
             studioOperation = PassportStudioOperation.LoadingPhoto
             scope.launch {
                 val bitmap = withContext(Dispatchers.IO) {
-                    decodeSampledBitmapFromUri(context, it, 2048)
+                    decodeSampledBitmapFromUri(context, it, 1280)
                 }
                 if (photoSessionGeneration == nextGen) {
                     loadNewBitmapIntoStudio(bitmap, autoRemoveBackground = true)
@@ -434,11 +461,22 @@ fun PassportPhotoScreen(
         val activeGen = photoSessionGeneration
         studioOperation = PassportStudioOperation.RefiningEdges
         scope.launch {
-            val refined = withContext(Dispatchers.Default) {
-                buildHaloFreeForegroundCutout(srcBmp, cachedMask, newMode)
+            val refined = try {
+                withContext(Dispatchers.Default) {
+                    buildHaloFreeForegroundCutout(srcBmp, cachedMask, newMode)
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                null
             }
             if (photoSessionGeneration == activeGen) {
-                cutoutForegroundBitmap = refined
+                if (refined != null) {
+                    cutoutForegroundBitmap = refined
+                } else {
+                    Toast.makeText(context, "Unable to refine edges right now", Toast.LENGTH_SHORT).show()
+                }
                 studioOperation = PassportStudioOperation.Idle
             }
         }
@@ -532,6 +570,7 @@ fun PassportPhotoScreen(
                 generatedFile,
                 clientNameInput,
                 isPrintSheet,
+                if (isPrintSheet) sheetCopyCount.count else 1,
                 uploadToDrive
             ) { success, message, syncedToCloud ->
                 studioOperation = PassportStudioOperation.Idle
@@ -574,6 +613,21 @@ fun PassportPhotoScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    val mergedPassportPresets = remember(customPresetsKb) {
+                        (listOf(20, 30, 40, 50) + customPresetsKb)
+                            .filter { it in 10..2000 }
+                            .distinct()
+                            .sorted()
+                    }
+                    TargetSizePresetChipGroup(
+                        presetsKb = mergedPassportPresets,
+                        selectedKb = parsedKb,
+                        onSelectPreset = { kb ->
+                            modalState = PassportModalState.CustomCompressionDialog(kb.toString())
+                        },
+                        wrapRows = false,
+                        tagPrefix = "passport_custom_preset"
+                    )
                     OutlinedTextField(
                         value = customCompModal.sizeInput,
                         onValueChange = { input ->
@@ -613,8 +667,32 @@ fun PassportPhotoScreen(
         )
     }
 
-    val sheetPreviewModal = modalState as? PassportModalState.SheetPreviewDialog
     val previewSourceBmp = cutoutForegroundBitmap ?: originalBitmap
+    if (modalState is PassportModalState.SinglePreviewDialog && previewSourceBmp != null) {
+        PassportSinglePreviewDialog(
+            sourceBitmap = previewSourceBmp,
+            dimension = selectedDimension,
+            bgColor = selectedColor,
+            cropScale = cropScale,
+            cropOffsetX = cropOffsetX,
+            cropOffsetY = cropOffsetY,
+            targetSizeKb = passportTargetSizeKb,
+            lightingConfig = lightingConfig,
+            stampState = stampState,
+            driveFolderName = driveTarget.folderName,
+            onSaveLocal = {
+                modalState = PassportModalState.None
+                triggerExport(isPrintSheet = false, uploadToDrive = false)
+            },
+            onUploadDrive = {
+                modalState = PassportModalState.None
+                triggerExport(isPrintSheet = false, uploadToDrive = true)
+            },
+            onDismiss = { modalState = PassportModalState.None }
+        )
+    }
+
+    val sheetPreviewModal = modalState as? PassportModalState.SheetPreviewDialog
     if (sheetPreviewModal != null && previewSourceBmp != null) {
         PassportSheetPreviewDialog(
             sourceBitmap = previewSourceBmp,
@@ -779,7 +857,7 @@ fun PassportPhotoScreen(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                "Snap a live portrait with our guided camera or import from gallery. Automatically removes old background halos, applies studio colors, and syncs to Google Drive.",
+                                "Snap a portrait or import from gallery. Export a 1-piece single photo for portal uploads or a 4, 5, 6, or 8 photo 4×6 print grid with Drive sync.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
@@ -1613,10 +1691,11 @@ fun PassportPhotoScreen(
                     }
                 }
 
-                // Dual Export Actions: Local Storage + Direct Google Drive Upload
+                // Output Mode Selection + Export & Cloud Upload (Single 1-Piece vs 4/5/6/8 Grid Sheet)
                 Card(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -1624,231 +1703,364 @@ fun PassportPhotoScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
-                            "Export & Cloud Upload",
+                            "Output Format & Cloud Upload",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.ExtraBold
                         )
 
-                        // 1. Single Passport Photo Row + Live Estimated Output Size
-                        val compressionTag = if (passportTargetSizeKb > 0) "Max ${passportTargetSizeKb} KB" else "Max 98% Quality"
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Single Photo (${selectedDimension.widthPx}×${selectedDimension.heightPx} • $compressionTag)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            estimatedSingleKb?.let { kb ->
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
-                                ) {
-                                    Text(
-                                        text = "Est. ~$kb KB",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-                        }
+                        // Explicit Output Mode Segmented Switch: Single 1-Piece Photo vs 4/5/6/8 Grid Sheet
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            OutlinedButton(
-                                onClick = { triggerExport(isPrintSheet = false, uploadToDrive = false) },
-                                enabled = !isBusy,
+                            val isSingleSelected = outputMode == PassportOutputMode.SINGLE
+                            Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(50.dp)
-                                    .testTag("passport_save_single_local_button")
-                            ) {
-                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (studioOperation is PassportStudioOperation.SavingLocalSingle) "Saving..." else "Save Phone",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
-                                )
-                            }
-
-                            Button(
-                                onClick = { triggerExport(isPrintSheet = false, uploadToDrive = true) },
-                                enabled = !isBusy,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primary
+                                color = if (isSingleSelected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                border = BorderStroke(
+                                    width = if (isSingleSelected) 1.5.dp else 1.dp,
+                                    color = if (isSingleSelected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                                 ),
                                 modifier = Modifier
-                                    .weight(1.25f)
-                                    .height(50.dp)
-                                    .testTag("passport_upload_single_drive_button")
+                                    .weight(1f)
+                                    .heightIn(min = 52.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(enabled = !isBusy) { outputMode = PassportOutputMode.SINGLE }
+                                    .testTag("passport_mode_single_tab")
                             ) {
-                                Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (studioOperation is PassportStudioOperation.UploadingDriveSingle) "Uploading..." else "Upload to Drive",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-
-                        // 2. Customizable 4x6 Print Sheet Row (4 / 6 / 8 Copies + Cut Marks + Live Preview Grid)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "4×6 Printable Sheet (300 DPI)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontWeight = FontWeight.Bold
-                            )
-                            TextButton(
-                                onClick = {
-                                    modalState = PassportModalState.SheetPreviewDialog(
-                                        copyCount = sheetCopyCount,
-                                        cutMarksState = sheetCutMarksState
-                                    )
-                                },
-                                enabled = !isBusy,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.testTag("passport_preview_sheet_button")
-                            ) {
-                                Icon(Icons.Default.Preview, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Preview 4×6 Grid", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold)
-                            }
-                        }
-
-                        // Copy count selector (4 / 6 / 8)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            PrintSheetCopyCount.entries.forEach { countOption ->
-                                val selected = sheetCopyCount == countOption
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                                    border = BorderStroke(
-                                        width = if (selected) 1.5.dp else 1.dp,
-                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 42.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable(enabled = !isBusy) { sheetCopyCount = countOption }
-                                        .testTag("passport_sheet_copies_${countOption.count}")
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
                                 ) {
-                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                    Icon(
+                                        imageVector = Icons.Default.Person,
+                                        contentDescription = null,
+                                        tint = if (isSingleSelected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Column {
                                         Text(
-                                            text = countOption.shortLabel,
+                                            text = "1 Single Photo",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (isSingleSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                            else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "1 Piece • Portal",
                                             style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
-                                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                            fontSize = 10.sp,
+                                            color = if (isSingleSelected) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+
+                            val isGridSelected = outputMode == PassportOutputMode.GRID_SHEET
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isGridSelected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                border = BorderStroke(
+                                    width = if (isGridSelected) 1.5.dp else 1.dp,
+                                    color = if (isGridSelected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 52.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(enabled = !isBusy) { outputMode = PassportOutputMode.GRID_SHEET }
+                                    .testTag("passport_mode_grid_tab")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.GridView,
+                                        contentDescription = null,
+                                        tint = if (isGridSelected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Column {
+                                        Text(
+                                            text = "Grid Sheet",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (isGridSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                            else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "4 / 5 / 6 / 8 Photos",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontSize = 10.sp,
+                                            color = if (isGridSelected) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                 }
                             }
                         }
 
-                        // Cut Marks Toggle Row
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(enabled = !isBusy) {
-                                    sheetCutMarksState = if (sheetCutMarksState == PrintSheetCutMarksState.ENABLED) {
-                                        PrintSheetCutMarksState.HIDDEN
-                                    } else {
-                                        PrintSheetCutMarksState.ENABLED
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        if (outputMode == PassportOutputMode.SINGLE) {
+                            // 1. Single 1-Piece Passport Photo Controls
+                            val compressionTag = if (passportTargetSizeKb > 0) "Max ${passportTargetSizeKb} KB" else "Max 98% Quality"
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Single Photo (1 Piece)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "${selectedDimension.widthPx}×${selectedDimension.heightPx} px • $compressionTag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    estimatedSingleKb?.let { kb ->
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+                                        ) {
+                                            Text(
+                                                text = "~$kb KB",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { modalState = PassportModalState.SinglePreviewDialog },
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("passport_preview_single_button")
+                                    ) {
+                                        Icon(Icons.Default.Preview, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Preview", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold)
                                     }
                                 }
-                                .padding(vertical = 2.dp, horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                            }
+
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(
-                                    Icons.Default.ContentCut,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                OutlinedButton(
+                                    onClick = { triggerExport(isPrintSheet = false, uploadToDrive = false) },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .testTag("passport_save_single_local_button")
+                                ) {
+                                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (studioOperation is PassportStudioOperation.SavingLocalSingle) "Saving..." else "Save 1 Photo",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+
+                                Button(
+                                    onClick = { triggerExport(isPrintSheet = false, uploadToDrive = true) },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1.25f)
+                                        .height(50.dp)
+                                        .testTag("passport_upload_single_drive_button")
+                                ) {
+                                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (studioOperation is PassportStudioOperation.UploadingDriveSingle) "Uploading..." else "Upload 1 Photo",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        } else {
+                            // 2. Customizable 4x6 Print Grid Sheet Row (4 / 5 / 6 / 8 Copies + Cut Marks + Live Preview Grid)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    text = "Corner Scissor Cut Marks & Borders",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold
+                                    text = "4×6 Printable Grid (300 DPI)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                TextButton(
+                                    onClick = {
+                                        modalState = PassportModalState.SheetPreviewDialog(
+                                            copyCount = sheetCopyCount,
+                                            cutMarksState = sheetCutMarksState
+                                        )
+                                    },
+                                    enabled = !isBusy,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("passport_preview_sheet_button")
+                                ) {
+                                    Icon(Icons.Default.Preview, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Preview Grid", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold)
+                                }
+                            }
+
+                            // Copy count selector (4 / 5 / 6 / 8)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                PrintSheetCopyCount.entries.forEach { countOption ->
+                                    val selected = sheetCopyCount == countOption
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                        border = BorderStroke(
+                                            width = if (selected) 1.5.dp else 1.dp,
+                                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = !isBusy) { sheetCopyCount = countOption }
+                                            .testTag("passport_sheet_copies_${countOption.count}")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)) {
+                                            Text(
+                                                text = countOption.shortLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Cut Marks Toggle Row
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !isBusy) {
+                                        sheetCutMarksState = if (sheetCutMarksState == PrintSheetCutMarksState.ENABLED) {
+                                            PrintSheetCutMarksState.HIDDEN
+                                        } else {
+                                            PrintSheetCutMarksState.ENABLED
+                                        }
+                                    }
+                                    .padding(vertical = 2.dp, horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.ContentCut,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Corner Scissor Cut Marks & Borders",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Switch(
+                                    checked = sheetCutMarksState == PrintSheetCutMarksState.ENABLED,
+                                    onCheckedChange = { enabled ->
+                                        sheetCutMarksState = if (enabled) PrintSheetCutMarksState.ENABLED else PrintSheetCutMarksState.HIDDEN
+                                    },
+                                    enabled = !isBusy
                                 )
                             }
-                            Switch(
-                                checked = sheetCutMarksState == PrintSheetCutMarksState.ENABLED,
-                                onCheckedChange = { enabled ->
-                                    sheetCutMarksState = if (enabled) PrintSheetCutMarksState.ENABLED else PrintSheetCutMarksState.HIDDEN
-                                },
-                                enabled = !isBusy
-                            )
-                        }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = { triggerExport(isPrintSheet = true, uploadToDrive = false) },
-                                enabled = !isBusy,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(50.dp)
-                                    .testTag("passport_save_sheet_local_button")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (studioOperation is PassportStudioOperation.SavingLocalSheet) "Saving..." else "Save 4×6 Sheet",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
-                                )
-                            }
+                                OutlinedButton(
+                                    onClick = { triggerExport(isPrintSheet = true, uploadToDrive = false) },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .testTag("passport_save_sheet_local_button")
+                                ) {
+                                    Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (studioOperation is PassportStudioOperation.SavingLocalSheet) "Saving..." else "Save ${sheetCopyCount.count}-Grid",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
 
-                            Button(
-                                onClick = { triggerExport(isPrintSheet = true, uploadToDrive = true) },
-                                enabled = !isBusy,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFF00C853),
-                                    contentColor = Color.White
-                                ),
-                                modifier = Modifier
-                                    .weight(1.25f)
-                                    .height(50.dp)
-                                    .testTag("passport_upload_sheet_drive_button")
-                            ) {
-                                Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (studioOperation is PassportStudioOperation.UploadingDriveSheet) "Uploading..." else "4×6 Sheet to Drive",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
-                                )
+                                Button(
+                                    onClick = { triggerExport(isPrintSheet = true, uploadToDrive = true) },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF00C853),
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1.25f)
+                                        .height(50.dp)
+                                        .testTag("passport_upload_sheet_drive_button")
+                                ) {
+                                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (studioOperation is PassportStudioOperation.UploadingDriveSheet) "Uploading..." else "${sheetCopyCount.count}-Grid to Drive",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
                             }
                         }
                     }
@@ -2053,6 +2265,184 @@ private fun PassportStudioLightingAndStampCard(
 }
 
 @Composable
+private fun PassportSinglePreviewDialog(
+    sourceBitmap: Bitmap,
+    dimension: PassportSizeStandard,
+    bgColor: Color,
+    cropScale: Float,
+    cropOffsetX: Float,
+    cropOffsetY: Float,
+    targetSizeKb: Int,
+    lightingConfig: PortraitLightingConfig,
+    stampState: NameDateStampState,
+    driveFolderName: String,
+    onSaveLocal: () -> Unit,
+    onUploadDrive: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var actualSizeKb by remember { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(
+        sourceBitmap,
+        dimension,
+        bgColor,
+        cropScale,
+        cropOffsetX,
+        cropOffsetY,
+        targetSizeKb,
+        lightingConfig,
+        stampState
+    ) {
+        val (renderedBmp, sizeKb) = try {
+            withContext(Dispatchers.IO) {
+                val bytes = compressSinglePassportToJpegBytes(
+                    bitmap = sourceBitmap,
+                    dimension = dimension,
+                    bgColor = bgColor,
+                    cropScale = cropScale,
+                    cropOffsetX = cropOffsetX,
+                    cropOffsetY = cropOffsetY,
+                    targetSizeKb = targetSizeKb,
+                    lightingConfig = lightingConfig,
+                    stampState = stampState
+                )
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    val kb = max(1, (bytes.size + 512) / 1024)
+                    bmp to kb
+                } else {
+                    null to null
+                }
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            t.printStackTrace()
+            null to null
+        }
+
+        val prev = previewBitmap
+        previewBitmap = renderedBmp
+        actualSizeKb = sizeKb
+        if (prev != null && prev != renderedBmp && !prev.isRecycled) {
+            try { prev.recycle() } catch (_: Exception) {}
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                previewBitmap?.let { if (!it.isRecycled) it.recycle() }
+            } catch (_: Exception) {}
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Card(
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(16.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            "Single Passport Photo Preview",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        val kbLabel = actualSizeKb?.let { "$it KB • " } ?: ""
+                        Text(
+                            "${kbLabel}${dimension.widthPx}×${dimension.heightPx} px • 1 Piece JPEG",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close Single Preview")
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .height(270.dp)
+                        .aspectRatio(dimension.aspectRatio)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFE5E7EB))
+                        .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = previewBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Single Passport Photo Output Preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        CircularProgressIndicator(modifier = Modifier.size(30.dp))
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onSaveLocal,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("passport_single_preview_save_button")
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Save 1 Photo", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                    }
+                    Button(
+                        onClick = onUploadDrive,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .height(48.dp)
+                            .testTag("passport_single_preview_upload_button")
+                    ) {
+                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Upload (${driveFolderName.take(10)})",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PassportSheetPreviewDialog(
     sourceBitmap: Bitmap,
     dimension: PassportSizeStandard,
@@ -2085,19 +2475,26 @@ private fun PassportSheetPreviewDialog(
         copyCount,
         cutMarksState
     ) {
-        val rendered = withContext(Dispatchers.Default) {
-            renderPassportSheetBitmap(
-                bitmap = sourceBitmap,
-                dimension = dimension,
-                bgColor = bgColor,
-                cropScale = cropScale,
-                cropOffsetX = cropOffsetX,
-                cropOffsetY = cropOffsetY,
-                copyCount = copyCount,
-                cutMarksState = cutMarksState,
-                lightingConfig = lightingConfig,
-                stampState = stampState
-            )
+        val rendered = try {
+            withContext(Dispatchers.Default) {
+                renderPassportSheetBitmap(
+                    bitmap = sourceBitmap,
+                    dimension = dimension,
+                    bgColor = bgColor,
+                    cropScale = cropScale,
+                    cropOffsetX = cropOffsetX,
+                    cropOffsetY = cropOffsetY,
+                    copyCount = copyCount,
+                    cutMarksState = cutMarksState,
+                    lightingConfig = lightingConfig,
+                    stampState = stampState
+                )
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            t.printStackTrace()
+            null
         }
         val prev = sheetBitmap
         sheetBitmap = rendered
@@ -2123,10 +2520,13 @@ private fun PassportSheetPreviewDialog(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(16.dp)
         ) {
             Column(
-                modifier = Modifier.padding(18.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
@@ -2175,7 +2575,7 @@ private fun PassportSheetPreviewDialog(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     PrintSheetCopyCount.entries.forEach { countOption ->
                         val selected = copyCount == countOption
@@ -2185,15 +2585,18 @@ private fun PassportSheetPreviewDialog(
                             border = if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable { onChangeCopyCount(countOption) }
+                                .testTag("passport_preview_sheet_copies_${countOption.count}")
                         ) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)) {
                                 Text(
                                     text = countOption.shortLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
-                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
                                 )
                             }
                         }
@@ -2228,10 +2631,11 @@ private fun PassportSheetPreviewDialog(
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
+                            .testTag("passport_sheet_preview_save_button")
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Save Sheet", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("Save Sheet", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
                     }
                     Button(
                         onClick = onUploadDrive,
@@ -2240,6 +2644,7 @@ private fun PassportSheetPreviewDialog(
                         modifier = Modifier
                             .weight(1.2f)
                             .height(48.dp)
+                            .testTag("passport_sheet_preview_upload_button")
                     ) {
                         Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -2414,7 +2819,7 @@ private fun PassportCompressionCard(
             }
 
             Text(
-                text = "Applies adaptive JPEG compression to Single Passport Photos while preserving official pixel dimensions. 8-Photo 4×6 print sheets stay at 300 DPI.",
+                text = "Applies adaptive JPEG compression to Single (1-Piece) Passport Photos while preserving official pixel dimensions. Multi-photo 4×6 print sheets (4, 5, 6, or 8 copies) stay at 300 DPI.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2481,9 +2886,12 @@ private fun PassportLiveCameraDialog(
 
     DisposableEffect(Unit) {
         onDispose {
-            try {
-                ProcessCameraProvider.getInstance(context).get().unbindAll()
-            } catch (_: Exception) {}
+            val future = ProcessCameraProvider.getInstance(context)
+            future.addListener({
+                try {
+                    future.get().unbindAll()
+                } catch (_: Exception) {}
+            }, ContextCompat.getMainExecutor(context))
         }
     }
 
@@ -2685,7 +3093,7 @@ private fun PassportLiveCameraDialog(
                                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                                         scope.launch {
                                             val decoded = withContext(Dispatchers.IO) {
-                                                val bmp = decodeSampledBitmapFromUri(context, Uri.fromFile(photoFile), 2048)
+                                                val bmp = decodeSampledBitmapFromUri(context, Uri.fromFile(photoFile), 1280)
                                                 try { photoFile.delete() } catch (_: Exception) {}
                                                 bmp
                                             }
@@ -3371,27 +3779,19 @@ private fun renderPassportSheetBitmap(
         lightingConfig = lightingConfig,
         stampState = stampState
     )
-    // Standard 4x6 inch landscape print sheet at 300 DPI = 1800 x 1200 px
-    val sheetW = 1800
-    val sheetH = 1200
-    val sheetBmp = Bitmap.createBitmap(sheetW, sheetH, Bitmap.Config.ARGB_8888)
+    val layout = PassportSheetLayoutSpec.computeLayout(
+        copyCount = copyCount.count,
+        cols = copyCount.cols,
+        rows = copyCount.rows,
+        singleWidthPx = singleBmp.width,
+        singleHeightPx = singleBmp.height
+    )
+    val sheetBmp = Bitmap.createBitmap(layout.sheetWidthPx, layout.sheetHeightPx, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(sheetBmp)
     canvas.drawColor(0xFFFFFFFF.toInt())
 
-    val cols = copyCount.cols
-    val rows = copyCount.rows
-    val maxAllowedW = (sheetW - (cols + 1) * 44) / cols
-    val cellW = min(413, maxAllowedW)
-    val aspectH = (cellW.toFloat() * singleBmp.height.toFloat() / singleBmp.width.toFloat()).toInt()
-    val cellH = min(aspectH, (sheetH - (rows + 1) * 44) / rows)
-    val finalCellW = (cellH.toFloat() * singleBmp.width.toFloat() / singleBmp.height.toFloat()).toInt().coerceAtMost(cellW)
-    val scaledSingle = Bitmap.createScaledBitmap(singleBmp, finalCellW, cellH, true)
+    val scaledSingle = Bitmap.createScaledBitmap(singleBmp, layout.cellWidthPx, layout.cellHeightPx, true)
     singleBmp.recycle()
-
-    val totalGridW = cols * finalCellW
-    val totalGridH = rows * cellH
-    val gapX = (sheetW - totalGridW) / (cols + 1)
-    val gapY = (sheetH - totalGridH) / (rows + 1)
 
     val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -3405,30 +3805,23 @@ private fun renderPassportSheetBitmap(
     }
     val tickLen = 14f
 
-    for (r in 0 until rows) {
-        for (c in 0 until cols) {
-            val left = (gapX + c * (finalCellW + gapX)).toFloat()
-            val top = (gapY + r * (cellH + gapY)).toFloat()
-            val right = left + finalCellW
-            val bottom = top + cellH
+    for (slot in layout.slots) {
+        canvas.drawBitmap(scaledSingle, slot.left, slot.top, null)
 
-            canvas.drawBitmap(scaledSingle, left, top, null)
+        if (cutMarksState == PrintSheetCutMarksState.ENABLED) {
+            canvas.drawRect(slot.left, slot.top, slot.right, slot.bottom, borderPaint)
+            // Crisp L-shaped outer corner cut ticks for scissor alignment
+            canvas.drawLine(slot.left - tickLen, slot.top, slot.left, slot.top, cutTickPaint)
+            canvas.drawLine(slot.left, slot.top - tickLen, slot.left, slot.top, cutTickPaint)
 
-            if (cutMarksState == PrintSheetCutMarksState.ENABLED) {
-                canvas.drawRect(left, top, right, bottom, borderPaint)
-                // Crisp L-shaped outer corner cut ticks for scissor alignment
-                canvas.drawLine(left - tickLen, top, left, top, cutTickPaint)
-                canvas.drawLine(left, top - tickLen, left, top, cutTickPaint)
+            canvas.drawLine(slot.right, slot.top, slot.right + tickLen, slot.top, cutTickPaint)
+            canvas.drawLine(slot.right, slot.top - tickLen, slot.right, slot.top, cutTickPaint)
 
-                canvas.drawLine(right, top, right + tickLen, top, cutTickPaint)
-                canvas.drawLine(right, top - tickLen, right, top, cutTickPaint)
+            canvas.drawLine(slot.left - tickLen, slot.bottom, slot.left, slot.bottom, cutTickPaint)
+            canvas.drawLine(slot.left, slot.bottom, slot.left, slot.bottom + tickLen, cutTickPaint)
 
-                canvas.drawLine(left - tickLen, bottom, left, bottom, cutTickPaint)
-                canvas.drawLine(left, bottom, left, bottom + tickLen, cutTickPaint)
-
-                canvas.drawLine(right, bottom, right + tickLen, bottom, cutTickPaint)
-                canvas.drawLine(right, bottom, right, bottom + tickLen, cutTickPaint)
-            }
+            canvas.drawLine(slot.right, slot.bottom, slot.right + tickLen, slot.bottom, cutTickPaint)
+            canvas.drawLine(slot.right, slot.bottom, slot.right, slot.bottom + tickLen, cutTickPaint)
         }
     }
     scaledSingle.recycle()

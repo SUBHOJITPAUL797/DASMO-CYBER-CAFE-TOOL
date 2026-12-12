@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,6 +26,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.util.UpdateChecker
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 
 sealed interface UpdateDownloadUiState {
     data object Idle : UpdateDownloadUiState
@@ -70,6 +72,7 @@ fun InAppUpdateDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -121,7 +124,7 @@ fun InAppUpdateDialog(
                     }
 
                     Icon(
-                        imageVector = Icons.Default.ArrowForward,
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
                         contentDescription = null,
                         modifier = Modifier.size(14.dp),
                         tint = MaterialTheme.colorScheme.outline
@@ -146,7 +149,7 @@ fun InAppUpdateDialog(
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = String.format("%.1f MB", updateInfo.apkSizeMb),
+                                text = String.format(Locale.US, "%.1f MB", updateInfo.apkSizeMb),
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -212,7 +215,7 @@ fun InAppUpdateDialog(
                                     fontWeight = FontWeight.Medium
                                 )
                                 Text(
-                                    text = "${(state.progress * 100).toInt()}% (${String.format("%.1f", state.downloadedMb)} / ${String.format("%.1f", state.totalMb)} MB)",
+                                    text = "${(state.progress * 100).toInt()}% (${String.format(Locale.US, "%.1f", state.downloadedMb)} / ${String.format(Locale.US, "%.1f", state.totalMb)} MB)",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.primary
@@ -231,7 +234,8 @@ fun InAppUpdateDialog(
                     }
                     is UpdateDownloadUiState.Downloaded -> {
                         Surface(
-                            color = Color(0xFFE8F5E9),
+                            color = Color(0xFF2E7D32).copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, Color(0xFF2E7D32).copy(alpha = 0.4f)),
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -250,7 +254,7 @@ fun InAppUpdateDialog(
                                     text = "Download complete. Tap Install below.",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
-                                    color = Color(0xFF2E7D32)
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
                         }

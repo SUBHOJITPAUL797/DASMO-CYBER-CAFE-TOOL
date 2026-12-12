@@ -164,6 +164,7 @@ fun AdminDashboardScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
                 .background(MaterialTheme.colorScheme.background)
         ) {
             // Status Notification
@@ -179,7 +180,7 @@ fun AdminDashboardScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -190,12 +191,15 @@ fun AdminDashboardScreen(
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.weight(1f)
                         )
-                        IconButton(onClick = onClearStatus, modifier = Modifier.size(20.dp)) {
+                        IconButton(
+                            onClick = onClearStatus,
+                            modifier = Modifier.minimumInteractiveComponentSize().size(40.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "Dismiss",
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -217,7 +221,7 @@ fun AdminDashboardScreen(
                     textColor = MaterialTheme.colorScheme.onSurface,
                     isSelected = selectedFilter == AdminUserFilter.ALL,
                     onClick = { selectedFilter = AdminUserFilter.ALL },
-                    modifier = Modifier.width(85.dp)
+                    modifier = Modifier.widthIn(min = 85.dp)
                 )
                 StatCard(
                     title = "Pending",
@@ -226,7 +230,7 @@ fun AdminDashboardScreen(
                     textColor = Color(0xFFFFB74D),
                     isSelected = selectedFilter == AdminUserFilter.PENDING,
                     onClick = { selectedFilter = AdminUserFilter.PENDING },
-                    modifier = Modifier.width(85.dp)
+                    modifier = Modifier.widthIn(min = 85.dp)
                 )
                 StatCard(
                     title = "Approved",
@@ -235,7 +239,7 @@ fun AdminDashboardScreen(
                     textColor = Color(0xFF00E676),
                     isSelected = selectedFilter == AdminUserFilter.APPROVED,
                     onClick = { selectedFilter = AdminUserFilter.APPROVED },
-                    modifier = Modifier.width(85.dp)
+                    modifier = Modifier.widthIn(min = 85.dp)
                 )
                 StatCard(
                     title = "Revoked",
@@ -244,7 +248,7 @@ fun AdminDashboardScreen(
                     textColor = MaterialTheme.colorScheme.error,
                     isSelected = selectedFilter == AdminUserFilter.REVOKED,
                     onClick = { selectedFilter = AdminUserFilter.REVOKED },
-                    modifier = Modifier.width(85.dp)
+                    modifier = Modifier.widthIn(min = 85.dp)
                 )
                 StatCard(
                     title = "Admins",
@@ -253,7 +257,7 @@ fun AdminDashboardScreen(
                     textColor = MaterialTheme.colorScheme.primary,
                     isSelected = selectedFilter == AdminUserFilter.ADMINS,
                     onClick = { selectedFilter = AdminUserFilter.ADMINS },
-                    modifier = Modifier.width(85.dp)
+                    modifier = Modifier.widthIn(min = 85.dp)
                 )
                 val totalSystemScans = allUsers.sumOf { it.totalScannedCount }
                 StatCard(
@@ -261,7 +265,7 @@ fun AdminDashboardScreen(
                     count = totalSystemScans.toInt(),
                     color = Color(0xFF00BFA5).copy(alpha = 0.16f),
                     textColor = Color(0xFF1DE9B6),
-                    modifier = Modifier.width(95.dp)
+                    modifier = Modifier.widthIn(min = 95.dp)
                 )
             }
 
@@ -700,8 +704,8 @@ fun AdminUserCard(
                     if (!user.isAdmin && user.deviceId.isNotBlank()) {
                         TextButton(
                             onClick = onResetDevice,
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                            modifier = Modifier.height(24.dp)
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 36.dp)
                         ) {
                             Text("Reset Lock", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
                         }
@@ -816,8 +820,8 @@ fun AdminUserCard(
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Approve", fontSize = 12.sp)
                                 }
-                                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                                IconButton(onClick = onDelete, modifier = Modifier.size(44.dp)) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
                                 }
                             }
                         }
@@ -874,20 +878,20 @@ fun AdminUserCard(
                             }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                IconButton(onClick = onSetExpiry, modifier = Modifier.size(34.dp)) {
+                                IconButton(onClick = onSetExpiry, modifier = Modifier.size(44.dp)) {
                                     Icon(
                                         imageVector = Icons.Default.AccessTime,
                                         contentDescription = "Set Expiry",
                                         tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
-                                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                                IconButton(onClick = onDelete, modifier = Modifier.size(44.dp)) {
                                     Icon(
                                         imageVector = Icons.Default.DeleteOutline,
                                         contentDescription = "Delete User",
                                         tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }

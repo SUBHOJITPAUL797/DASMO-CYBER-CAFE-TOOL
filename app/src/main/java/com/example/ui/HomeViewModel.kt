@@ -15,8 +15,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.data.AppDatabase
+import com.example.data.CompressionPresetSpec
 import com.example.data.DocumentEntity
 import com.example.data.ImageProcessor
+import com.example.data.LocalDocumentOcrParser
+import com.example.data.LocalOcrRunner
+import com.example.data.PresetMutationResult
+import com.example.data.PresetMutationStatus
 import com.example.data.SettingsRepository
 import com.example.network.Content
 import com.example.network.DocumentAnalysisResult
@@ -48,12 +53,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import java.io.ByteArrayOutputStream
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withLock
 import android.util.Log
 
@@ -210,10 +211,6 @@ class HomeViewModel(
     private val _batchVerificationGroups = MutableStateFlow<List<BatchGroup>?>(null)
     val batchVerificationGroups: StateFlow<List<BatchGroup>?> = _batchVerificationGroups.asStateFlow()
 
-    private val textRecognizer by lazy {
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    }
-
     override fun onCleared() {
         super.onCleared()
         synchronized(autoRetryLock) {
@@ -221,11 +218,6 @@ class HomeViewModel(
         }
         unregisterNetworkRecoveryCallback()
         cleanupShrinkPdfTempFile()
-        try {
-            textRecognizer.close()
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
         authListenerRegistration?.remove()
         usersListenerRegistration?.remove()
     }
@@ -236,6 +228,9 @@ class HomeViewModel(
 
     val targetSizeKb = settingsRepository.targetSizeKb
         .stateIn(viewModelScope, SharingStarted.Lazily, 500)
+
+    val customSizePresetsKb: StateFlow<List<Int>> = settingsRepository.customSizePresetsKb
+        .stateIn(viewModelScope, SharingStarted.Eagerly, CompressionPresetSpec.DEFAULT_PRESETS_KB)
 
     val imageFormat = settingsRepository.imageFormat
         .stateIn(viewModelScope, SharingStarted.Lazily, "PDF")
@@ -868,9 +863,10 @@ class HomeViewModel(
             if (isPassportDoc && !pendingPassportPrefs.contains(doc.fileName)) {
                 return@filter false
             }
-            // Compressed PDFs saved locally (when user disabled Drive upload) are NOT in pending_upload_targets
-            val isCompressedPdf = doc.documentType.equals("Compressed PDF", ignoreCase = true)
-            if (isCompressedPdf && !pendingUploadPrefs.contains(doc.fileName)) {
+            // Compressed PDFs/Images saved locally (when user disabled Drive upload) are NOT in pending_upload_targets
+            val isCompressedToolDoc = doc.documentType.equals("Compressed PDF", ignoreCase = true) ||
+                doc.documentType.equals("Compressed Image", ignoreCase = true)
+            if (isCompressedToolDoc && !pendingUploadPrefs.contains(doc.fileName)) {
                 return@filter false
             }
             resolveLocalFileForRetry(doc) != null
@@ -1407,8 +1403,61 @@ class HomeViewModel(
 
     fun updateTargetSize(sizeKb: Int) {
         viewModelScope.launch {
-            settingsRepository.setTargetSizeKb(sizeKb)
+            settingsRepository.setTargetSizeKb(
+                sizeKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+            )
             _subfolderAtLastSizeChange.value = _targetSubfolder.value
+        }
+    }
+
+    fun addCustomSizePreset(
+        sizeKb: Int,
+        alsoSelectAsTarget: Boolean = false,
+        onResult: ((PresetMutationResult) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = settingsRepository.addCustomSizePreset(sizeKb)
+            if (res.status == PresetMutationStatus.SUCCESS && alsoSelectAsTarget) {
+                settingsRepository.setTargetSizeKb(
+                    sizeKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+                )
+                _subfolderAtLastSizeChange.value = _targetSubfolder.value
+            }
+            onResult?.invoke(res)
+        }
+    }
+
+    fun removeCustomSizePreset(
+        sizeKb: Int,
+        onResult: ((PresetMutationResult) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = settingsRepository.removeCustomSizePreset(sizeKb)
+            onResult?.invoke(res)
+        }
+    }
+
+    fun replaceCustomSizePreset(
+        oldKb: Int,
+        newKb: Int,
+        alsoSelectIfWasTarget: Boolean = true,
+        onResult: ((PresetMutationResult) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = settingsRepository.replaceCustomSizePreset(oldKb, newKb)
+            if (res.status == PresetMutationStatus.SUCCESS && alsoSelectIfWasTarget && targetSizeKb.value == oldKb) {
+                settingsRepository.setTargetSizeKb(
+                    newKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+                )
+                _subfolderAtLastSizeChange.value = _targetSubfolder.value
+            }
+            onResult?.invoke(res)
+        }
+    }
+
+    fun resetCustomSizePresets() {
+        viewModelScope.launch {
+            settingsRepository.resetCustomSizePresets()
         }
     }
 
@@ -1822,10 +1871,13 @@ class HomeViewModel(
             )
             _activeQueue.update { it + initialItem }
 
+            var pageFiles: List<File> = emptyList()
+            var handedOffToUploadOrPending = false
+            var combinedFile: File? = null
             try {
                 postProcessing("Copying page images...")
                 updateQueueStatus(queueId, "Copying page images...", QueueItemPhase.PROCESSING)
-                val pageFiles = imageUris.mapIndexed { index, uri ->
+                pageFiles = imageUris.mapIndexed { index, uri ->
                     val file = File(context.cacheDir, "multi_page_${java.util.UUID.randomUUID()}_$index.jpeg")
                     ImageProcessor.fixImageOrientation(context, uri, file)
                 }
@@ -1837,24 +1889,34 @@ class HomeViewModel(
                 var documentType = "Document"
 
                 if (enableAiAnalysis.value) {
-                    var analyzed = false
                     try {
                         val base64Image = encodeFileToBase64(firstPageFile)
                         val analysis = analyzeDocumentWithNvidia(base64Image)
-                        if (analysis != null && analysis.personName.isNotBlank() && !analysis.personName.equals("Unknown", ignoreCase = true)) {
-                            personName = sanitizePersonName(analysis.personName)
-                            documentType = sanitizeDocumentType(analysis.documentType, "")
-                            analyzed = true
+                        if (analysis != null) {
+                            val aiName = sanitizePersonName(analysis.personName)
+                            val aiType = sanitizeDocumentType(analysis.documentType, "")
+                            if (!aiName.equals("Unknown", ignoreCase = true)) {
+                                personName = aiName
+                            }
+                            if (!aiType.equals("Document", ignoreCase = true)) {
+                                documentType = aiType
+                            }
                         }
                     } catch (e: Exception) {
                         e.printStackTrace()
                     }
-                    // Seamless offline fallback to on-device ML Kit OCR if online analysis failed or returned Unknown
-                    if (!analyzed || personName.equals("Unknown", ignoreCase = true)) {
+                    // Seamless on-device ML Kit OCR fallback whenever AI missed either person name or category
+                    if (personName.equals("Unknown", ignoreCase = true) || documentType.equals("Document", ignoreCase = true)) {
                         try {
                             val localAnalysis = analyzeDocumentLocally(firstPageFile)
-                            personName = sanitizePersonName(localAnalysis.personName)
-                            documentType = sanitizeDocumentType(localAnalysis.documentType)
+                            val localName = sanitizePersonName(localAnalysis.personName)
+                            val localType = sanitizeDocumentType(localAnalysis.documentType)
+                            if (personName.equals("Unknown", ignoreCase = true) && !localName.equals("Unknown", ignoreCase = true)) {
+                                personName = localName
+                            }
+                            if (documentType.equals("Document", ignoreCase = true) && !localType.equals("Document", ignoreCase = true)) {
+                                documentType = localType
+                            }
                         } catch (e: Exception) {
                             e.printStackTrace()
                         }
@@ -1869,29 +1931,46 @@ class HomeViewModel(
                     }
                 }
 
+                // If 2+ pages were scanned and Page 1 missed personName or documentType (e.g. Back side scanned first),
+                // inspect Page 2 locally as well and reuse that result for the ID-card check below.
+                var secondPageAnalysis: DocumentAnalysisResult? = null
+                if (pageFiles.size >= 2 && (personName.equals("Unknown", ignoreCase = true) || documentType.equals("Document", ignoreCase = true))) {
+                    try {
+                        val p2 = analyzeDocumentLocally(pageFiles[1])
+                        secondPageAnalysis = p2
+                        val p2Name = sanitizePersonName(p2.personName)
+                        val p2Type = sanitizeDocumentType(p2.documentType)
+                        if (personName.equals("Unknown", ignoreCase = true) && !p2Name.equals("Unknown", ignoreCase = true)) {
+                            personName = p2Name
+                        }
+                        if (documentType.equals("Document", ignoreCase = true) && !p2Type.equals("Document", ignoreCase = true)) {
+                            documentType = p2Type
+                        }
+                    } catch (_: Exception) {}
+                }
+
                 _activeQueue.update { it.map { item ->
                     if (item.id == queueId) item.copy(personName = personName, documentType = documentType) else item
                 } }
 
                 val pagePaths = pageFiles.map { it.absolutePath }
-                val nonIdFullPageTypes = setOf("Birth Certificate", "Death Certificate", "Marksheet")
                 var isId = imageUris.size == 2 &&
                     useA4Format.value &&
-                    documentType !in nonIdFullPageTypes &&
+                    LocalDocumentOcrParser.isCompactIdCardType(documentType) &&
                     ImageProcessor.canPairFitOnSingleA4IdSheet(pagePaths)
 
                 // Extra smart check when 2 pages were scanned via "Add Page":
-                // If Page 2 is a full-page certificate or a DIFFERENT specific ID card than Page 1
+                // If Page 2 is a full-page certificate/bill/letter or a DIFFERENT specific ID card than Page 1
                 // (e.g. Page 1 = Birth Certificate / Aadhaar Card and Page 2 = PAN Card),
                 // they are 2 separate documents, NOT Front+Back of the same card -> use 2-page PDF!
                 if (isId && pageFiles.size == 2) {
                     try {
-                        val secondPageAnalysis = analyzeDocumentLocally(pageFiles[1])
-                        val secondDocType = sanitizeDocumentType(secondPageAnalysis.documentType)
-                        if (secondDocType in nonIdFullPageTypes) {
+                        val p2 = secondPageAnalysis ?: analyzeDocumentLocally(pageFiles[1])
+                        val secondDocType = sanitizeDocumentType(p2.documentType)
+                        if (!LocalDocumentOcrParser.isCompactIdCardType(secondDocType)) {
                             isId = false
                         } else if (documentType != "Document" && secondDocType != "Document" && documentType != secondDocType) {
-                            // E.g. Page 1 is Voter ID / Birth Certificate and Page 2 is PAN Card (or Page 2 is a single-sided PAN Card)
+                            // E.g. Page 1 is Voter ID and Page 2 is PAN Card (2 distinct cards)
                             isId = false
                         }
                     } catch (_: Exception) {}
@@ -1899,11 +1978,12 @@ class HomeViewModel(
 
                 postProcessing("Creating preview image...")
                 updateQueueStatus(queueId, "Creating preview image...", QueueItemPhase.PROCESSING)
-                val combinedFile = File(context.cacheDir, "combined_multi_${java.util.UUID.randomUUID()}.jpeg")
+                val targetCombined = File(context.cacheDir, "combined_multi_${java.util.UUID.randomUUID()}.jpeg")
+                combinedFile = targetCombined
                 val resultFile = if (isId) {
-                    ImageProcessor.combineImagesToA4(pagePaths, combinedFile)
+                    ImageProcessor.combineImagesToA4(pagePaths, targetCombined)
                 } else {
-                    ImageProcessor.combineImages(pagePaths, combinedFile)
+                    ImageProcessor.combineImages(pagePaths, targetCombined)
                 }
 
                 if (resultFile == null) {
@@ -1917,7 +1997,7 @@ class HomeViewModel(
                 updateQueueStatus(queueId, "Compressing preview...", QueueItemPhase.PROCESSING)
                 val compressedPreviewFile = ImageProcessor.compressImage(resultFile, targetKb, compressionCodec.value, autoEnhance = autoEnhanceEnabled.value)
 
-                try { resultFile.delete() } catch (e: Exception) {}
+                try { resultFile.delete() } catch (_: Exception) {}
 
                 // When a multi-page scan is NOT a 1-sheet ID card pair (so it has 2+ separate pages),
                 // ensure the default format is at least PDF (or BOTH) rather than single-image JPEG.
@@ -1933,10 +2013,11 @@ class HomeViewModel(
 
                 if (isId) {
                     pageFiles.forEach { file ->
-                        try { file.delete() } catch (e: Exception) {}
+                        try { file.delete() } catch (_: Exception) {}
                     }
                 }
 
+                handedOffToUploadOrPending = true
                 if (showConfirmation.value) {
                     postStatusMessage("Multi-scan complete. Please confirm.", StatusBannerTone.SUCCESS)
                     updateQueueStatus(queueId, "Awaiting Confirmation", QueueItemPhase.AWAITING_CONFIRMATION)
@@ -1953,22 +2034,36 @@ class HomeViewModel(
                     clearStatusMessage()
                     updateQueueStatus(queueId, "Saving automatically...", QueueItemPhase.PROCESSING)
 
+                    val autoPersonName = if (personName.isBlank() || personName.equals("Unknown", ignoreCase = true)) {
+                        "Client_${System.currentTimeMillis() % 100000}"
+                    } else {
+                        personName
+                    }
                     viewModelScope.launch {
                         executeBackgroundUpload(
                             context,
                             queueId,
                             compressedPreviewFile,
-                            personName,
+                            autoPersonName,
                             documentType,
                             effectiveFormat,
                             pageFiles = if (!isId) pageFiles else null
                         )
                     }
                 }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                postStatusMessage("Failed: ${e.message}", StatusBannerTone.ERROR)
-                updateQueueStatus(queueId, "Failed: ${e.message}", QueueItemPhase.FAILED)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                postStatusMessage("Failed: ${t.localizedMessage ?: t.message ?: "Scan error"}", StatusBannerTone.ERROR)
+                updateQueueStatus(queueId, "Failed: ${t.localizedMessage ?: t.message ?: "Scan error"}", QueueItemPhase.FAILED)
+            } finally {
+                if (!handedOffToUploadOrPending) {
+                    try { combinedFile?.delete() } catch (_: Exception) {}
+                    pageFiles.forEach { file ->
+                        try { file.delete() } catch (_: Exception) {}
+                    }
+                }
             }
         }
 
@@ -2011,13 +2106,13 @@ class HomeViewModel(
                 val existingSuffix = oldBase.substringAfterLast("_", "").takeIf { it.length == 4 && it.all { c -> c.isLetterOrDigit() } }
                     ?: java.util.UUID.randomUUID().toString().take(4)
 
-                val safePersonName = checkedPersonName.replace(" ", "_").trim()
-                val safeDocumentType = checkedDocumentType.replace(" ", "_").trim()
-                val newBaseName = if (nameBeforeType.value) {
-                    "${safePersonName}_${safeDocumentType}_$existingSuffix"
-                } else {
-                    "${safeDocumentType}_${safePersonName}_$existingSuffix"
-                }
+                val useNameFirst = settingsRepository.nameBeforeType.first()
+                val newBaseName = LocalDocumentOcrParser.buildLocalFileNameBase(
+                    personName = checkedPersonName,
+                    documentType = checkedDocumentType,
+                    nameBeforeType = useNameFirst,
+                    uniqueSuffix = existingSuffix
+                )
 
                 val finalJpgName = "$newBaseName.jpeg"
                 val finalPdfName = "$newBaseName.pdf"
@@ -2042,17 +2137,16 @@ class HomeViewModel(
                     // A4 Sheet Canvas: strictly for 2 compact ID card pages (Front + Back) when the A4 toggle is enabled
                     // AND both images fit on a single A4 sheet without portrait overflow or clipping.
                     val editPagePaths = tempPageFiles.map { it.absolutePath }
-                    val nonIdFullPageTypes = setOf("Birth Certificate", "Death Certificate", "Marksheet")
                     isId = newPageUris.size == 2 &&
                         useA4Format.value &&
-                        checkedDocumentType !in nonIdFullPageTypes &&
+                        LocalDocumentOcrParser.isCompactIdCardType(checkedDocumentType) &&
                         ImageProcessor.canPairFitOnSingleA4IdSheet(editPagePaths)
 
                     if (isId && tempPageFiles.size == 2) {
                         try {
                             val firstType = sanitizeDocumentType(analyzeDocumentLocally(tempPageFiles[0]).documentType)
                             val secondType = sanitizeDocumentType(analyzeDocumentLocally(tempPageFiles[1]).documentType)
-                            if (firstType in nonIdFullPageTypes || secondType in nonIdFullPageTypes) {
+                            if (!LocalDocumentOcrParser.isCompactIdCardType(firstType) || !LocalDocumentOcrParser.isCompactIdCardType(secondType)) {
                                 isId = false
                             } else if (firstType != "Document" && secondType != "Document" && firstType != secondType) {
                                 isId = false
@@ -2156,7 +2250,8 @@ class HomeViewModel(
             documentType.trim()
         }
 
-        val activeTargetSize = (customTargetSizeKb ?: targetSizeKb.value).coerceIn(10, 10000)
+        val activeTargetSize = (customTargetSizeKb ?: targetSizeKb.value)
+            .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
 
         // Update queue item info, format & status
         _activeQueue.update { it.map { item ->
@@ -2175,14 +2270,14 @@ class HomeViewModel(
             val email = settingsRepository.googleEmail.first()
             val folderId = settingsRepository.driveFolderId.first()
 
-            val safePersonName = checkedPersonName.replace(" ", "_").trim()
-            val safeDocumentType = checkedDocumentType.replace(" ", "_").trim()
+            val useNameFirst = settingsRepository.nameBeforeType.first()
             val suffixId = java.util.UUID.randomUUID().toString().take(4)
-            val finalNameBase = if (nameBeforeType.value) {
-                "${safePersonName}_${safeDocumentType}_$suffixId"
-            } else {
-                "${safeDocumentType}_${safePersonName}_$suffixId"
-            }
+            val finalNameBase = LocalDocumentOcrParser.buildLocalFileNameBase(
+                personName = checkedPersonName,
+                documentType = checkedDocumentType,
+                nameBeforeType = useNameFirst,
+                uniqueSuffix = suffixId
+            )
             val finalJpgName = "${finalNameBase}.jpeg"
             val finalPdfName = "${finalNameBase}.pdf"
             val dbFileName = if (format == UploadFormat.PDF || format == UploadFormat.BOTH) finalPdfName else finalJpgName
@@ -2451,7 +2546,8 @@ class HomeViewModel(
         var finalPdfName = ""
         var oldJpgName: String? = null
         var oldPdfName: String? = null
-        val activeTargetSize = (customTargetSizeKb ?: targetSizeKb.value).coerceIn(10, 10000)
+        val activeTargetSize = (customTargetSizeKb ?: targetSizeKb.value)
+            .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
         var trackedNewDocId: Int? = null
 
         try {
@@ -2468,19 +2564,18 @@ class HomeViewModel(
                 }
             }
 
-            val safePersonName = checkedPersonName.replace(" ", "_").trim()
-            val safeDocumentType = checkedDocumentType.replace(" ", "_").trim()
-            
             val finalNameBase: String
             if (isRetry && existingDoc != null) {
                 finalNameBase = existingDoc.fileName.substringBeforeLast(".")
             } else {
+                val useNameFirst = settingsRepository.nameBeforeType.first()
                 val suffixId = java.util.UUID.randomUUID().toString().take(4)
-                finalNameBase = if (nameBeforeType.value) {
-                    "${safePersonName}_${safeDocumentType}_$suffixId"
-                } else {
-                    "${safeDocumentType}_${safePersonName}_$suffixId"
-                }
+                finalNameBase = LocalDocumentOcrParser.buildLocalFileNameBase(
+                    personName = checkedPersonName,
+                    documentType = checkedDocumentType,
+                    nameBeforeType = useNameFirst,
+                    uniqueSuffix = suffixId
+                )
             }
             finalJpgName = "${finalNameBase}.jpeg"
             finalPdfName = "${finalNameBase}.pdf"
@@ -3126,7 +3221,7 @@ class HomeViewModel(
         val pending = _pendingDocuments.value.firstOrNull() ?: return
         _pendingDocuments.update { it.drop(1) } // dismiss dialog immediately to allow continued scanning
 
-        val checkedPersonName = if (personName.trim().isEmpty()) {
+        val checkedPersonName = if (personName.trim().isEmpty() || personName.trim().equals("Unknown", ignoreCase = true)) {
             "Client_${System.currentTimeMillis() % 100000}"
         } else {
             personName.trim()
@@ -3370,6 +3465,7 @@ class HomeViewModel(
     }
 
     private fun encodeFileToBase64(file: File): String {
+        var bmp: Bitmap? = null
         return try {
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, options)
@@ -3377,16 +3473,21 @@ class HomeViewModel(
             var inSampleSize = 1
             val reqSize = 1024
             val maxDim = maxOf(options.outWidth, options.outHeight)
-            while (maxDim / (inSampleSize * 2) >= reqSize) {
-                inSampleSize *= 2
+            if (maxDim > 0) {
+                while (maxDim / (inSampleSize * 2) >= reqSize) {
+                    inSampleSize *= 2
+                }
             }
 
             options.inJustDecodeBounds = false
             options.inSampleSize = inSampleSize
-            var bmp = BitmapFactory.decodeFile(file.absolutePath, options)
+            bmp = BitmapFactory.decodeFile(file.absolutePath, options)
             if (bmp == null) {
-                val bytes = file.readBytes()
-                return Base64.encodeToString(bytes, Base64.NO_WRAP)
+                return if (file.length() <= 4L * 1024L * 1024L) {
+                    Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+                } else {
+                    ""
+                }
             }
 
             if (bmp.width > reqSize || bmp.height > reqSize) {
@@ -3402,595 +3503,38 @@ class HomeViewModel(
 
             val stream = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.JPEG, 82, stream)
-            bmp.recycle()
             Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
-        } catch (e: Exception) {
-            e.printStackTrace()
-            val bytes = file.readBytes()
-            Base64.encodeToString(bytes, Base64.NO_WRAP)
-        }
-    }
-
-    private suspend fun analyzeDocumentLocally(imageFile: File): DocumentAnalysisResult = withContext(Dispatchers.IO) {
-        suspendCancellableCoroutine { continuation ->
-            var bitmap: Bitmap? = null
+        } catch (t: Throwable) {
+            t.printStackTrace()
+            if (file.length() <= 4L * 1024L * 1024L) {
+                runCatching { Base64.encodeToString(file.readBytes(), Base64.NO_WRAP) }.getOrDefault("")
+            } else {
+                ""
+            }
+        } finally {
             try {
-                val options = BitmapFactory.Options()
-                options.inJustDecodeBounds = true
-                BitmapFactory.decodeFile(imageFile.absolutePath, options)
-
-                var inSampleSize = 1
-                val reqWidth = 1400
-                val reqHeight = 1400
-                val height = options.outHeight
-                val width = options.outWidth
-                if (height > reqHeight || width > reqWidth) {
-                    val halfHeight = height / 2
-                    val halfWidth = width / 2
-                    while (halfHeight / inSampleSize >= reqHeight && halfWidth / inSampleSize >= reqWidth) {
-                        inSampleSize *= 2
-                    }
-                }
-                options.inSampleSize = inSampleSize
-                options.inJustDecodeBounds = false
-
-                bitmap = BitmapFactory.decodeFile(imageFile.absolutePath, options)
-                if (bitmap == null) {
-                    continuation.resume(DocumentAnalysisResult("Unknown", "Document"))
-                    return@suspendCancellableCoroutine
-                }
-
-                val rotationDegrees = try {
-                    val exif = android.media.ExifInterface(imageFile.absolutePath)
-                    when (exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)) {
-                        android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                        android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                        android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                        else -> 0
-                    }
-                } catch (e: Exception) {
-                    0
-                }
-
-                val image = InputImage.fromBitmap(bitmap, rotationDegrees)
-
-                textRecognizer.process(image)
-                    .addOnSuccessListener { visionText ->
-                        if (continuation.isActive) {
-                            // Sort OCR lines spatially (top-to-bottom with 16px row tolerance, then left-to-right)
-                            // so two-column Indian ID cards (Voter ID, Aadhaar, DL, Passport) read in true visual order.
-                            val sortedLines = visionText.textBlocks
-                                .flatMap { it.lines }
-                                .sortedWith { a, b ->
-                                    val boxA = a.boundingBox
-                                    val boxB = b.boundingBox
-                                    if (boxA != null && boxB != null) {
-                                        val topDiff = boxA.top - boxB.top
-                                        if (kotlin.math.abs(topDiff) <= 16) {
-                                            boxA.left.compareTo(boxB.left)
-                                        } else {
-                                            topDiff
-                                        }
-                                    } else {
-                                        0
-                                    }
-                                }
-                                .map { it.text.trim() }
-                                .filter { it.isNotEmpty() }
-
-                            val spatiallyOrderedText = if (sortedLines.isNotEmpty()) {
-                                sortedLines.joinToString("\n")
-                            } else {
-                                visionText.text
-                            }
-                            val result = try {
-                                extractLocalDetails(spatiallyOrderedText)
-                            } catch (e: Exception) {
-                                DocumentAnalysisResult("Unknown", "Document")
-                            }
-                            continuation.resume(result)
-                        }
-                        try { bitmap?.recycle() } catch (ex: Exception) {}
-                    }
-                    .addOnFailureListener { e ->
-                        e.printStackTrace()
-                        if (continuation.isActive) {
-                            continuation.resume(DocumentAnalysisResult("Unknown", "Document"))
-                        }
-                        try { bitmap?.recycle() } catch (ex: Exception) {}
-                    }
-            } catch (e: Throwable) {
-                e.printStackTrace()
-                if (continuation.isActive) {
-                    continuation.resume(DocumentAnalysisResult("Unknown", "Document"))
-                }
-                try { bitmap?.recycle() } catch (ex: Exception) {}
-            }
+                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+            } catch (_: Exception) {}
         }
     }
 
-    private fun extractLocalDetails(fullText: String): DocumentAnalysisResult {
-        var personName = "Unknown"
-        var documentType = "Document"
+    private suspend fun analyzeDocumentLocally(imageFile: File): DocumentAnalysisResult =
+        LocalOcrRunner.analyzeImageFile(imageFile)
 
-        val lowercaseText = fullText.lowercase()
-        val lines = fullText.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+    private fun extractLocalDetails(fullText: String): DocumentAnalysisResult =
+        com.example.data.LocalDocumentOcrParser.extractDetails(fullText)
 
-        // 1. Multi-Signal Weighted Document Classification
-        var aadhaarScore = 0
-        var panScore = 0
-        var voterScore = 0
-        var dlScore = 0
-        var passportScore = 0
-        var marksheetScore = 0
-        var rationScore = 0
-        var birthCertScore = 0
-        var deathCertScore = 0
+    private fun sanitizePersonName(detectedName: String): String =
+        com.example.data.LocalDocumentOcrParser.sanitizePersonName(detectedName)
 
-        if (lowercaseText.contains("birth certificate") || lowercaseText.contains("certificate of birth")) birthCertScore += 22
-        if (lowercaseText.contains("registration of births") || lowercaseText.contains("births & deaths") || lowercaseText.contains("births and deaths")) birthCertScore += 14
-        if (lowercaseText.contains("sub-registrar (birth") || lowercaseText.contains("registrar of birth") || lowercaseText.contains("form-5") || lowercaseText.contains("form no. 5")) birthCertScore += 10
+    private fun sanitizeDocumentType(detectedType: String, keywordText: String = ""): String =
+        com.example.data.LocalDocumentOcrParser.sanitizeDocumentType(detectedType, keywordText)
 
-        if (lowercaseText.contains("death certificate") || lowercaseText.contains("certificate of death")) deathCertScore += 22
-        if (lowercaseText.contains("date of death") || lowercaseText.contains("place of death") || lowercaseText.contains("form-6") || lowercaseText.contains("form no. 6")) deathCertScore += 12
+    private fun isBlacklistedLine(line: String): Boolean =
+        com.example.data.LocalDocumentOcrParser.isBlacklistedLine(line)
 
-        if (Regex("\\b\\d{4}[\\s-]\\d{4}[\\s-]\\d{4}\\b").containsMatchIn(fullText)) aadhaarScore += 12
-        if (lowercaseText.contains("aadhaar") || lowercaseText.contains("aadhar") || lowercaseText.contains("adhar")) aadhaarScore += 10
-        if (lowercaseText.contains("unique identification") || lowercaseText.contains("uidai")) aadhaarScore += 8
-        if (fullText.contains("आधार")) aadhaarScore += 5
-        if (lowercaseText.contains("mera aadhaar") || lowercaseText.contains("meri pehchaan") || lowercaseText.contains("enrolment no")) aadhaarScore += 5
-
-        if (Regex("\\b[A-Za-z]{5}[0-9]{4}[A-Za-z]\\b").containsMatchIn(fullText)) panScore += 12
-        if (lowercaseText.contains("permanent account number") || lowercaseText.contains("permanent account")) panScore += 10
-        if (lowercaseText.contains("income tax department") || lowercaseText.contains("income tax")) panScore += 10
-
-        if (lowercaseText.contains("election commission of india") || lowercaseText.contains("election commission")) voterScore += 12
-        if (lowercaseText.contains("elector photo identity card") || lowercaseText.contains("elector's photo identity") || lowercaseText.contains("identity card")) voterScore += 10
-        if (lowercaseText.contains("voter id") || lowercaseText.contains("voter card") || lowercaseText.contains("elector's name") || lowercaseText.contains("elector name")) voterScore += 10
-        if (Regex("\\b[A-Za-z]{3}[0-9]{7}\\b").containsMatchIn(fullText) || Regex("\\b[A-Za-z]{2}/\\d{2}/\\d{3}/\\d{6}\\b").containsMatchIn(fullText)) voterScore += 8
-        if (fullText.contains("निर्वाचन") || fullText.contains("मतदाता")) voterScore += 6
-
-        if (lowercaseText.contains("driving licence") || lowercaseText.contains("driving license")) dlScore += 12
-        if (lowercaseText.contains("dl no") || lowercaseText.contains("authorization to drive") || lowercaseText.contains("motor vehicles")) dlScore += 10
-        if (lowercaseText.contains("transport department") || lowercaseText.contains("union of india")) dlScore += 6
-
-        if (lowercaseText.contains("republic of india") && lowercaseText.contains("passport")) passportScore += 14
-        if (lowercaseText.contains("passport no") || lowercaseText.contains("given name") || Regex("P<[A-Z]{3}[A-Z<]{10,}").containsMatchIn(fullText)) passportScore += 12
-
-        if (lowercaseText.contains("marksheet") || lowercaseText.contains("mark sheet") || lowercaseText.contains("marks statement")) marksheetScore += 12
-        if (lowercaseText.contains("board of") && lowercaseText.contains("examination")) marksheetScore += 10
-
-        if (lowercaseText.contains("ration card") || lowercaseText.contains("smart ration card")) rationScore += 12
-        if (lowercaseText.contains("department of food") || lowercaseText.contains("food and civil supplies")) rationScore += 8
-
-        val scores = mapOf(
-            "Birth Certificate" to birthCertScore,
-            "Death Certificate" to deathCertScore,
-            "Aadhaar Card" to aadhaarScore,
-            "PAN Card" to panScore,
-            "Voter ID" to voterScore,
-            "Driving License" to dlScore,
-            "Passport" to passportScore,
-            "Marksheet" to marksheetScore,
-            "Ration Card" to rationScore
-        )
-
-        val bestMatch = scores.maxByOrNull { it.value }
-        if (bestMatch != null && bestMatch.value >= 4) {
-            documentType = bestMatch.key
-        }
-
-        // Helper: strips leading labels, trailing 2-column form fields, honorifics, and punctuation from a candidate name line
-        fun cleanCandidateName(raw: String): String {
-            var s = raw.trim(':', '-', ' ', '=', '|', '।', '.', ',', '/', ';', '_')
-            // Strip any inline label prefix
-            val labelRegex = Regex("^(?:elector'?s?\\s*name|card\\s*holder'?s?\\s*name|holder'?s?\\s*name|name\\s*of\\s*holder|name\\s*of\\s*candidate|name\\s*of\\s*child|child'?s?\\s*name|student'?s?\\s*name|full\\s*name|given\\s*name(?:\\(s\\))?|surname|name)\\s*[:\\-=|।.]*\\s*", RegexOption.IGNORE_CASE)
-            s = s.replace(labelRegex, "").trim(':', '-', ' ', '=', '|', '।', '.', ',', '/', ';', '_')
-            // Strip any trailing second-column field on the same line (e.g., "RAMJOY ROY   GENDER : MALE" on 2-column certificates)
-            val trailingColumnRegex = Regex("\\b(?:gender|sex|male|female|transgender|date\\s*of\\s*birth|dob|yob|place\\s*of\\s*birth|age|blood\\s*group|nationality|religion|caste|certificate\\s*no|registration\\s*no|epic|aadhaar|aadhar)\\b.*$", RegexOption.IGNORE_CASE)
-            s = s.replace(trailingColumnRegex, "").trim(':', '-', ' ', '=', '|', '।', '.', ',', '/', ';', '_')
-            // Strip common Indian honorific titles at the start so the pure person name remains
-            val titleRegex = Regex("^(?:shri|smt|sri|kumari|km|mr|mrs|ms|dr|late)\\.?\\s+", RegexOption.IGNORE_CASE)
-            s = s.replace(titleRegex, "").trim()
-            // Keep only ASCII letters and spaces
-            s = s.replace(Regex("[^a-zA-Z\\s]"), " ").replace(Regex("\\s+"), " ").trim()
-            return s
-        }
-
-        fun isParentOrRelationLabel(lineLower: String): Boolean {
-            return lineLower.contains("father") ||
-                   lineLower.contains("mother") ||
-                   lineLower.contains("husband") ||
-                   lineLower.contains("spouse") ||
-                   lineLower.contains("wife") ||
-                   lineLower.contains("guardian") ||
-                   lineLower.contains("relation") ||
-                   lineLower.contains("care of") ||
-                   Regex("\\b(?:s/o|d/o|w/o|c/o|s/w/d)\\b").containsMatchIn(lineLower)
-        }
-
-        // 2. Document-Specific High-Precision Name Extraction
-        var foundName = ""
-
-        // ─── A. PASSPORT (MRZ + Given Name / Surname Combiner) ───
-        if (documentType == "Passport" || Regex("P<[A-Z]{3}[A-Z<]{10,}").containsMatchIn(fullText)) {
-            // 1. Check ICAO MRZ line: P<INDPAUL<<SUBHOJIT<<<<<<<<<<<<
-            val mrzMatch = Regex("P<[A-Z]{3}([A-Z]+)<<([A-Z<]+)").find(fullText.replace(" ", ""))
-            if (mrzMatch != null) {
-                val surname = mrzMatch.groupValues[1].replace("<", " ").trim()
-                val givenNames = mrzMatch.groupValues[2].split("<").filter { it.isNotBlank() }.joinToString(" ").trim()
-                val combined = "$givenNames $surname".trim()
-                if (isValidLatinName(combined) && !isBlacklistedLine(combined)) {
-                    foundName = combined
-                }
-            }
-            // 2. Visual Inspection Zone fallback: Surname + Given Name(s)
-            if (foundName.isEmpty()) {
-                var surname = ""
-                var givenName = ""
-                for (i in lines.indices) {
-                    val low = lines[i].lowercase()
-                    if (low.contains("surname") && !low.contains("given")) {
-                        val after = cleanCandidateName(lines[i].substringAfterLast("surname", lines[i].substringAfterLast("Surname", "")))
-                        if (isValidLatinName(after) && !isBlacklistedLine(after)) {
-                            surname = after
-                        } else if (i + 1 < lines.size) {
-                            val next = cleanCandidateName(lines[i + 1])
-                            if (isValidLatinName(next) && !isBlacklistedLine(next)) surname = next
-                        }
-                    } else if (low.contains("given name")) {
-                        val after = cleanCandidateName(lines[i].substringAfterLast("name(s)", lines[i].substringAfterLast("name", "")))
-                        if (isValidLatinName(after) && !isBlacklistedLine(after)) {
-                            givenName = after
-                        } else if (i + 1 < lines.size) {
-                            val next = cleanCandidateName(lines[i + 1])
-                            if (isValidLatinName(next) && !isBlacklistedLine(next)) givenName = next
-                        }
-                    }
-                }
-                val combined = listOf(givenName, surname).filter { it.isNotBlank() }.joinToString(" ").trim()
-                if (isValidLatinName(combined) && !isBlacklistedLine(combined)) {
-                    foundName = combined
-                }
-            }
-        }
-
-        // ─── B. VOTER ID (Old & New EPIC Layouts) ───
-        if (foundName.isEmpty() && documentType == "Voter ID") {
-            for (i in lines.indices) {
-                val lineLower = lines[i].lowercase()
-                // Strictly match the Elector's Name / Name field and NEVER Father's / Husband's / Mother's / Relation's Name
-                val isElectorNameField = (lineLower.contains("elector's name") ||
-                                          lineLower.contains("elector name") ||
-                                          lineLower.contains("electors name") ||
-                                          (lineLower.contains("name") && !isParentOrRelationLabel(lineLower)))
-                if (isElectorNameField && !isParentOrRelationLabel(lineLower)) {
-                    val idx = lineLower.lastIndexOf("name")
-                    if (idx != -1) {
-                        val rawAfter = lines[i].substring(idx + 4)
-                        val candidateAfter = cleanCandidateName(rawAfter)
-                        if (isValidLatinName(candidateAfter) && !isBlacklistedLine(candidateAfter)) {
-                            foundName = candidateAfter
-                            break
-                        }
-                    }
-                    // Look ahead up to 3 lines (in case line i+1 is ':' or Hindi/regional script, and line i+2 is the English name)
-                    for (offset in 1..3) {
-                        if (i + offset >= lines.size) break
-                        val lookaheadLine = lines[i + offset]
-                        val lookaheadLower = lookaheadLine.lowercase()
-                        // Stop looking ahead if we hit Father's/Husband's/Mother's Name or Sex/Age/DOB
-                        if (isParentOrRelationLabel(lookaheadLower) ||
-                            lookaheadLower.contains("sex") ||
-                            lookaheadLower.contains("age") ||
-                            lookaheadLower.contains("date of birth") ||
-                            lookaheadLower.contains("dob")) {
-                            break
-                        }
-                        val candidateNext = cleanCandidateName(lookaheadLine)
-                        if (isValidLatinName(candidateNext) && !isBlacklistedLine(candidateNext)) {
-                            foundName = candidateNext
-                            break
-                        }
-                    }
-                    if (foundName.isNotEmpty()) break
-                }
-            }
-        }
-
-        // ─── C. PAN CARD (Labeled & Unlabeled Positional Layouts) ───
-        if (foundName.isEmpty() && documentType == "PAN Card") {
-            for (i in lines.indices) {
-                val lineLower = lines[i].lowercase()
-                if (lineLower.contains("name") && !isParentOrRelationLabel(lineLower)) {
-                    val idx = lineLower.lastIndexOf("name")
-                    val after = cleanCandidateName(lines[i].substring(idx + 4))
-                    if (isValidLatinName(after) && !isBlacklistedLine(after)) {
-                        foundName = after
-                        break
-                    }
-                    for (offset in 1..2) {
-                        if (i + offset < lines.size) {
-                            val nextLine = lines[i + offset]
-                            if (isParentOrRelationLabel(nextLine.lowercase())) break
-                            val candidate = cleanCandidateName(nextLine)
-                            if (isValidLatinName(candidate) && !isBlacklistedLine(candidate)) {
-                                foundName = candidate
-                                break
-                            }
-                        }
-                    }
-                    if (foundName.isNotEmpty()) break
-                }
-            }
-            // Positional fallback for older PAN cards without "Name" label:
-            // Collect valid uppercase English name lines above DOB / Permanent Account Number; first is Holder, second is Father
-            if (foundName.isEmpty()) {
-                val candidateNames = mutableListOf<String>()
-                for (line in lines) {
-                    val low = line.lowercase()
-                    if (low.contains("permanent account") || low.contains("date of birth") || Regex("\\b\\d{2}/\\d{2}/\\d{4}\\b").containsMatchIn(line)) {
-                        break
-                    }
-                    val cleaned = cleanCandidateName(line)
-                    if (isValidLatinName(cleaned) && !isBlacklistedLine(cleaned) && !isParentOrRelationLabel(low)) {
-                        candidateNames.add(cleaned)
-                    }
-                }
-                if (candidateNames.isNotEmpty()) {
-                    foundName = candidateNames.first()
-                }
-            }
-        }
-
-        // ─── D. AADHAAR CARD (Bilingual English Line Above DOB / YOB / S/O) ───
-        if (foundName.isEmpty() && documentType == "Aadhaar Card") {
-            for (i in lines.indices) {
-                val lineLower = lines[i].lowercase()
-                if (lineLower.contains("dob") ||
-                    lineLower.contains("date of birth") ||
-                    lineLower.contains("year of birth") ||
-                    lineLower.contains("yob") ||
-                    Regex("\\b\\d{2}/\\d{2}/\\d{4}\\b").containsMatchIn(lines[i])) {
-                    // Search 1 to 3 lines upward for the English Latin name (skipping regional script lines)
-                    for (up in 1..3) {
-                        if (i - up >= 0) {
-                            val prevLine = lines[i - up]
-                            if (isParentOrRelationLabel(prevLine.lowercase())) continue
-                            val candidate = cleanCandidateName(prevLine)
-                            if (isValidLatinName(candidate) && !isBlacklistedLine(candidate)) {
-                                foundName = candidate
-                                break
-                            }
-                        }
-                    }
-                    if (foundName.isNotEmpty()) break
-                }
-            }
-            // Secondary Aadhaar check: line immediately above S/O, D/O, W/O, C/O
-            if (foundName.isEmpty()) {
-                for (i in 1 until lines.size) {
-                    val lineLower = lines[i].lowercase()
-                    if (Regex("\\b(?:s/o|d/o|w/o|c/o)\\b").containsMatchIn(lineLower)) {
-                        for (up in 1..2) {
-                            if (i - up >= 0) {
-                                val candidate = cleanCandidateName(lines[i - up])
-                                if (isValidLatinName(candidate) && !isBlacklistedLine(candidate)) {
-                                    foundName = candidate
-                                    break
-                                }
-                            }
-                        }
-                        if (foundName.isNotEmpty()) break
-                    }
-                }
-            }
-        }
-
-        // ─── E. UNIVERSAL LABELED FIELD SEARCH (DL, Marksheet, Ration Card, Fallback) ───
-        if (foundName.isEmpty()) {
-            val nameIndicators = listOf(
-                "elector's name", "elector name", "card holder name", "holder's name", "holder name",
-                "name of holder", "candidate's name", "name of candidate", "student's name", "student name",
-                "full name", "given name(s)", "given name", "name"
-            )
-            for (i in lines.indices) {
-                val lineLower = lines[i].lowercase()
-                if (isParentOrRelationLabel(lineLower)) continue
-
-                for (ind in nameIndicators) {
-                    if (lineLower.startsWith(ind) || lineLower.contains("$ind:") || lineLower.contains("$ind :") || lineLower.contains("$ind-") || lineLower.contains("$ind =")) {
-                        val idx = lineLower.indexOf(ind)
-                        if (idx != -1) {
-                            val afterInd = cleanCandidateName(lines[i].substring(idx + ind.length))
-                            if (isValidLatinName(afterInd) && !isBlacklistedLine(afterInd)) {
-                                foundName = afterInd
-                                break
-                            }
-                        }
-                        for (offset in 1..2) {
-                            if (i + offset < lines.size) {
-                                val nextLine = lines[i + offset]
-                                if (isParentOrRelationLabel(nextLine.lowercase())) break
-                                val candidate = cleanCandidateName(nextLine)
-                                if (isValidLatinName(candidate) && !isBlacklistedLine(candidate)) {
-                                    foundName = candidate
-                                    break
-                                }
-                            }
-                        }
-                        if (foundName.isNotEmpty()) break
-                    }
-                }
-                if (foundName.isNotEmpty()) break
-            }
-        }
-
-        // ─── F. POSITIONAL UPPERCASE / TITLECASE NAME HEURISTIC FALLBACK ───
-        if (foundName.isEmpty()) {
-            for (line in lines) {
-                if (isParentOrRelationLabel(line.lowercase())) continue
-                val cleaned = cleanCandidateName(line)
-                val words = cleaned.split("\\s+".toRegex()).filter { it.isNotBlank() }
-                if (words.size in 2..4 && cleaned.length in 5..36) {
-                    if (isValidLatinName(cleaned) && !isBlacklistedLine(cleaned)) {
-                        foundName = cleaned
-                        break
-                    }
-                }
-            }
-        }
-
-        if (foundName.isNotEmpty()) {
-            personName = foundName.split("\\s+".toRegex())
-                .filter { it.isNotBlank() }
-                .joinToString(" ") { word ->
-                    word.lowercase().replaceFirstChar { char -> char.titlecase() }
-                }
-        }
-
-        val sanName = sanitizePersonName(personName)
-        val sanType = sanitizeDocumentType(documentType, fullText)
-        return DocumentAnalysisResult(personName = sanName, documentType = sanType)
-    }
-
-    private fun sanitizePersonName(detectedName: String): String {
-        var cleaned = detectedName.trim()
-        if (cleaned.isEmpty() || cleaned.lowercase() == "unknown") {
-            return "Unknown"
-        }
-
-        val prefixes = listOf(
-            "card holder name", "cardholder name", "name of holder", "holder name",
-            "card holder", "cardholder", "head of family", "relation name", "full name",
-            "father's name", "father name", "mother's name", "mother name", "husband's name",
-            "husband name", "नाम", "elector's name", "elector name", "electors name", "name"
-        )
-
-        for (pref in prefixes) {
-            val lowerCleaned = cleaned.lowercase()
-            if (lowerCleaned.startsWith(pref)) {
-                cleaned = cleaned.substring(pref.length).trim(':', '-', ' ', '=', '।', '/', ',', '.')
-                break
-            }
-        }
-
-        cleaned = cleaned.replace(Regex("^(?:shri|smt|sri|kumari|km|mr|mrs|ms|dr|late)\\.?\\s+", RegexOption.IGNORE_CASE), "").trim()
-
-        val nameLower = cleaned.lowercase()
-        if (nameLower.isEmpty() || nameLower == "unknown") {
-            return "Unknown"
-        }
-
-        val blacklist = listOf(
-            "card holder", "cardholder", "holder name", "name of holder", "head of family", "father's name", "father name", "father", "mother", "mother's name", "husband", "spouse", "parent",
-            "voter id", "aadhaar", "aadhar", "pan card", "passport", "driving license", "driving licence", "marksheet", "ration card",
-            "signature", "photo", "thumb impression", "impression", "relation", "relationship", "address", "government", "government of india",
-            "income tax", "department", "election commission", "male", "female", "transgender", "sex", "sex male", "sex female", "yob", "dob", "date of birth", "place of birth",
-            "authority", "uidai", "epic", "serial no", "card no", "unique", "identification", "republic of india", "resident of", "to permanent",
-            "permanent account", "tax department", "transport department", "school board", "elector photo", "identity card", "marks statement", "roll no", "examination"
-        )
-
-        for (black in blacklist) {
-            if (nameLower == black || nameLower.startsWith("$black ") || (nameLower.length <= black.length + 4 && nameLower.contains(black))) {
-                return "Unknown"
-            }
-        }
-
-        if (!isValidLatinName(cleaned)) return "Unknown"
-
-        val words = cleaned.split("\\s+".toRegex()).filter { it.isNotBlank() }
-        if (words.isEmpty() || words.size > 5) return "Unknown"
-        if (cleaned.length <= 2) return "Unknown"
-
-        return words.joinToString(" ") { word ->
-            word.lowercase().replaceFirstChar { c -> c.titlecase() }
-        }
-    }
-
-    private fun sanitizeDocumentType(detectedType: String, keywordText: String = ""): String {
-        val typeLower = detectedType.trim().lowercase()
-        val textLower = keywordText.lowercase()
-
-        // Check Birth / Death Certificate first because certificates often list parents' EPIC / Aadhaar numbers as identity proof
-        if (typeLower.contains("birth certificate") || typeLower.contains("certificate of birth") ||
-            textLower.contains("birth certificate") || textLower.contains("certificate of birth") ||
-            (textLower.contains("registration of births") && !textLower.contains("death certificate"))) {
-            return "Birth Certificate"
-        }
-        if (typeLower.contains("death certificate") || typeLower.contains("certificate of death") ||
-            textLower.contains("death certificate") || textLower.contains("certificate of death")) {
-            return "Death Certificate"
-        }
-        if (typeLower.contains("aadhaar") || typeLower.contains("aadhar") || textLower.contains("aadhaar") || textLower.contains("aadhar") || textLower.contains("unique identification") || textLower.contains("uidai")) {
-            return "Aadhaar Card"
-        }
-        if (typeLower.contains("pan") || typeLower.contains("permanent account") || textLower.contains("permanent account") || textLower.contains("income tax")) {
-            return "PAN Card"
-        }
-        if (typeLower.contains("passport") || textLower.contains("passport")) {
-            return "Passport"
-        }
-        if (typeLower.contains("driving") || typeLower.contains("license") || typeLower.contains("licence") || textLower.contains("driving licence") || textLower.contains("driving license") || textLower.contains("dl no")) {
-            return "Driving License"
-        }
-        if (typeLower.contains("voter") || typeLower.contains("election") || typeLower.contains("elector") || typeLower.contains("epic") || typeLower.contains("identity card") || typeLower.contains("identity_card") || textLower.contains("voter") || textLower.contains("election commission") || textLower.contains("epic") || textLower.contains("elector photo")) {
-            return "Voter ID"
-        }
-        if (typeLower.contains("marksheet") || typeLower.contains("mark sheet") || textLower.contains("marksheet") || textLower.contains("mark sheet") || textLower.contains("roll no") || textLower.contains("examination")) {
-            return "Marksheet"
-        }
-        if (typeLower.contains("ration") || textLower.contains("ration card") || textLower.contains("ration")) {
-            return "Ration Card"
-        }
-
-        if (typeLower.contains("identity")) {
-            return "Voter ID"
-        }
-
-        return detectedType.trim().split(" ").filter { it.isNotBlank() }.joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }.ifEmpty { "Document" }
-    }
-
-    private fun isBlacklistedLine(line: String): Boolean {
-        val lower = line.lowercase().trim()
-        if (lower.length < 3) return true
-        val blacklists = listOf(
-            "government", "india", "income tax", "permanent", "department", "election", "commission", "signature", "card",
-            "father", "mother", "husband", "spouse", "address", "photo", "licence", "license", "republic", "citizen", "national",
-            "state", "district", "union", "authority", "unique", "identification", "school", "board", "voter", "birth", "date", "no",
-            "delhi", "mumbai", "kolkata", "chennai", "road", "street", "lane", "floor", "house", "flat", "office", "post", "bazar", "nagar",
-            "city", "town", "village", "taluk", "tehsil", "dist", "pin", "code", "phone", "mobile", "tel", "email", "web", "site",
-            "issue", "expiry", "holder", "assembly", "elector", "marksheet", "certificate", "examined", "roll", "marks", "grades",
-            "uidai", "mera aadhaar", "meri pehchaan", "sex", "male", "female", "transgender", "gender", "age", "dob", "yob", "blood", "group",
-            "valid", "till", "from", "non", "transport", "enrolment", "download", "virtual", "vid", "west", "bengal", "maharashtra", "bihar", "uttar", "pradesh"
-        )
-        return blacklists.any { Regex("\\b$it\\b").containsMatchIn(lower) } ||
-               lower.contains("help@") || lower.contains("www.") ||
-               lower.contains("elector's") || lower.contains("father's") || lower.contains("mother's") || lower.contains("husband's")
-    }
-
-    /**
-     * Validates that a candidate name consists of English Latin letters (a-z, A-Z)
-     * so regional script lines (Hindi/Bengali/Tamil) are skipped in favor of the English name line.
-     */
-    private fun isValidLatinName(line: String): Boolean {
-        val trimmed = line.trim()
-        if (trimmed.length < 3 || trimmed.length > 42) return false
-        if (trimmed.any { it.isDigit() }) return false
-        val invalidChars = listOf('@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '=', '[', ']', '{', '}', ';', ':', '"', '<', '>', '/', '\\', '|')
-        if (trimmed.any { it in invalidChars }) return false
-
-        val asciiLetters = trimmed.count { it in 'a'..'z' || it in 'A'..'Z' }
-        val nonSpaceChars = trimmed.count { !it.isWhitespace() }
-        if (nonSpaceChars == 0 || asciiLetters < 3) return false
-
-        // Require at least 80% of non-whitespace characters to be Latin ASCII letters
-        if (asciiLetters.toDouble() / nonSpaceChars.toDouble() < 0.80) return false
-
-        // Require at least one vowel in the name to reject random OCR consonant noise like "XBCDF"
-        val hasVowel = trimmed.any { it.lowercaseChar() in "aeiouy" }
-        return hasVowel
-    }
+    private fun isValidLatinName(line: String): Boolean =
+        com.example.data.LocalDocumentOcrParser.isValidLatinName(line)
 
     fun deleteSelectedDocuments(docIds: Set<Int>) {
         if (docIds.isEmpty()) return
@@ -4108,23 +3652,20 @@ class HomeViewModel(
         targetFolderId: String?,
         targetFolderName: String,
         uploadToDrive: Boolean,
+        sheetPhotoCount: Int = 8,
         onResult: (Boolean, String, Boolean) -> Unit
     ) {
         viewModelScope.launch {
-            val cleanClient = customClientName.trim()
-                .replace(Regex("[^a-zA-Z0-9_\\- ]"), "")
-                .replace(Regex("\\s+"), "_")
+            val cleanClient = LocalDocumentOcrParser.sanitizeFileNameToken(customClientName)
                 .ifEmpty { "Client_${System.currentTimeMillis() % 10000}" }
-            val docTypeLabel = if (isPrintSheet) "Passport_8Sheet" else "Passport_Photo"
+            val safeSheetCount = sheetPhotoCount.coerceIn(1, 16)
+            val docTypeLabel = if (isPrintSheet) "Passport_${safeSheetCount}Sheet" else "Passport_Photo"
             val suffix = java.util.UUID.randomUUID().toString().take(4)
-            val finalFileName = if (nameBeforeType.value) {
-                "${cleanClient}_${docTypeLabel}_$suffix.jpeg"
-            } else {
-                "${docTypeLabel}_${cleanClient}_$suffix.jpeg"
-            }
+            val useNameFirst = settingsRepository.nameBeforeType.first()
+            val finalFileName = "${LocalDocumentOcrParser.buildLocalFileNameBase(cleanClient, docTypeLabel, useNameFirst, suffix)}.jpeg"
 
             val queueId = java.util.UUID.randomUUID().toString()
-            val humanDocType = if (isPrintSheet) "Passport 4×6 Sheet" else "Passport Photo"
+            val humanDocType = if (isPrintSheet) "Passport 4×6 Sheet ($safeSheetCount Photos)" else "Passport Single Photo"
 
             if (uploadToDrive) {
                 _activeQueue.update {
@@ -4266,42 +3807,157 @@ class HomeViewModel(
         _shrinkPdfUiState.value = ShrinkPdfUiState.Inspecting
         shrinkPdfJob = viewModelScope.launch(Dispatchers.IO) {
             cleanupShrinkPdfTempFile()
+            var copiedTempFile: File? = null
             try {
                 val displayName = resolveDisplayNameFromUri(context, uri)
-                val tempFile = File(context.cacheDir, "shrink_src_${System.currentTimeMillis()}.pdf")
+                val resolvedMime = context.contentResolver.getType(uri)?.lowercase().orEmpty()
+                val lowerName = displayName.lowercase()
+
+                val rawTempFile = File(context.cacheDir, "shrink_src_${System.currentTimeMillis()}.tmp")
+                copiedTempFile = rawTempFile
                 val copied = context.contentResolver.openInputStream(uri)?.use { input ->
-                    tempFile.outputStream().use { output -> input.copyTo(output) }
+                    rawTempFile.outputStream().use { output -> input.copyTo(output) }
                     true
                 } ?: false
 
-                if (!copied || !tempFile.exists() || tempFile.length() <= 0L) {
-                    try { tempFile.delete() } catch (_: Exception) {}
-                    _shrinkPdfUiState.value = ShrinkPdfUiState.Error("Could not read the selected PDF file.")
+                if (!copied || !rawTempFile.exists() || rawTempFile.length() <= 0L) {
+                    try { rawTempFile.delete() } catch (_: Exception) {}
+                    _shrinkPdfUiState.value = ShrinkPdfUiState.Error("Could not read the selected file.")
                     return@launch
                 }
 
-                when (val inspected = ImageProcessor.inspectPdfFile(tempFile)) {
-                    is ImageProcessor.PdfInspectResult.Ready -> {
-                        activeShrinkTempFile = tempFile
-                        _shrinkPdfUiState.value = ShrinkPdfUiState.Selected(
-                            sourceUri = uri,
-                            tempSourceFile = tempFile,
-                            displayName = displayName,
-                            originalBytes = inspected.fileSizeBytes,
-                            pageCount = inspected.pageCount
-                        )
+                val header = ByteArray(16)
+                val headerRead = rawTempFile.inputStream().use { it.read(header) }
+                val hasPdfMagic = headerRead >= 5 &&
+                    com.example.data.PortalCaptureSpec.isPdfMagicBytes(header.copyOf(headerRead))
+
+                val imageBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                if (!hasPdfMagic) {
+                    BitmapFactory.decodeFile(rawTempFile.absolutePath, imageBounds)
+                }
+                val decodesAsImage = !hasPdfMagic && imageBounds.outWidth > 0 && imageBounds.outHeight > 0
+
+                val isImageFile = when {
+                    hasPdfMagic -> false
+                    decodesAsImage -> true
+                    resolvedMime.startsWith("image/") -> true
+                    lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") ||
+                        lowerName.endsWith(".png") || lowerName.endsWith(".webp") -> true
+                    else -> false
+                }
+
+                val finalExt = if (isImageFile) "img" else "pdf"
+                val typedTempFile = File(context.cacheDir, "shrink_src_${System.currentTimeMillis()}.$finalExt")
+                val tempFile = if (rawTempFile.renameTo(typedTempFile)) typedTempFile else rawTempFile
+                copiedTempFile = tempFile
+
+                if (isImageFile) {
+                    when (val inspected = ImageProcessor.inspectImageFile(tempFile)) {
+                        is ImageProcessor.ImageInspectResult.Ready -> {
+                            activeShrinkTempFile = tempFile
+                            var detectedPerson: String? = null
+                            var detectedDocType: String? = null
+                            var suggestedBaseName: String? = null
+                            try {
+                                val ocrResult = analyzeDocumentLocally(tempFile)
+                                val sanPerson = sanitizePersonName(ocrResult.personName)
+                                val sanType = sanitizeDocumentType(ocrResult.documentType)
+                                if (!sanPerson.equals("Unknown", ignoreCase = true)) {
+                                    detectedPerson = sanPerson
+                                }
+                                if (!sanType.equals("Document", ignoreCase = true)) {
+                                    detectedDocType = sanType
+                                }
+                                if (LocalDocumentOcrParser.isGenericCameraOrMessagingFileName(displayName)) {
+                                    val useNameFirst = settingsRepository.nameBeforeType.first()
+                                    suggestedBaseName = when {
+                                        detectedPerson != null -> LocalDocumentOcrParser.buildLocalFileNameBase(
+                                            personName = detectedPerson,
+                                            documentType = detectedDocType ?: "Document",
+                                            nameBeforeType = useNameFirst
+                                        )
+                                        detectedDocType != null -> LocalDocumentOcrParser.sanitizeFileNameToken(detectedDocType)
+                                        else -> null
+                                    }
+                                }
+                            } catch (_: Exception) {}
+
+                            _shrinkPdfUiState.value = ShrinkPdfUiState.Selected(
+                                sourceUri = uri,
+                                tempSourceFile = tempFile,
+                                displayName = displayName,
+                                originalBytes = inspected.fileSizeBytes,
+                                pageCount = 1,
+                                sourceKind = ImageProcessor.ShrinkSourceKind.IMAGE,
+                                imageWidthPx = inspected.widthPx,
+                                imageHeightPx = inspected.heightPx,
+                                suggestedOutputBaseName = suggestedBaseName,
+                                detectedPersonName = detectedPerson,
+                                detectedDocumentType = detectedDocType
+                            )
+                        }
+                        is ImageProcessor.ImageInspectResult.Error -> {
+                            try { tempFile.delete() } catch (_: Exception) {}
+                            _shrinkPdfUiState.value = ShrinkPdfUiState.Error(inspected.message)
+                        }
                     }
-                    is ImageProcessor.PdfInspectResult.Error -> {
-                        try { tempFile.delete() } catch (_: Exception) {}
-                        _shrinkPdfUiState.value = ShrinkPdfUiState.Error(inspected.message)
+                } else {
+                    when (val inspected = ImageProcessor.inspectPdfFile(tempFile)) {
+                        is ImageProcessor.PdfInspectResult.Ready -> {
+                            activeShrinkTempFile = tempFile
+                            var detectedPerson: String? = null
+                            var detectedDocType: String? = null
+                            var suggestedBaseName: String? = null
+                            try {
+                                val ocrResult = LocalOcrRunner.analyzePdfFirstPage(tempFile)
+                                val sanPerson = sanitizePersonName(ocrResult.personName)
+                                val sanType = sanitizeDocumentType(ocrResult.documentType)
+                                if (!sanPerson.equals("Unknown", ignoreCase = true)) {
+                                    detectedPerson = sanPerson
+                                }
+                                if (!sanType.equals("Document", ignoreCase = true)) {
+                                    detectedDocType = sanType
+                                }
+                                if (LocalDocumentOcrParser.isGenericCameraOrMessagingFileName(displayName)) {
+                                    val useNameFirst = settingsRepository.nameBeforeType.first()
+                                    suggestedBaseName = when {
+                                        detectedPerson != null -> LocalDocumentOcrParser.buildLocalFileNameBase(
+                                            personName = detectedPerson,
+                                            documentType = detectedDocType ?: "Document",
+                                            nameBeforeType = useNameFirst
+                                        )
+                                        detectedDocType != null -> LocalDocumentOcrParser.sanitizeFileNameToken(detectedDocType)
+                                        else -> null
+                                    }
+                                }
+                            } catch (_: Exception) {}
+
+                            _shrinkPdfUiState.value = ShrinkPdfUiState.Selected(
+                                sourceUri = uri,
+                                tempSourceFile = tempFile,
+                                displayName = displayName,
+                                originalBytes = inspected.fileSizeBytes,
+                                pageCount = inspected.pageCount,
+                                sourceKind = ImageProcessor.ShrinkSourceKind.PDF,
+                                suggestedOutputBaseName = suggestedBaseName,
+                                detectedPersonName = detectedPerson,
+                                detectedDocumentType = detectedDocType
+                            )
+                        }
+                        is ImageProcessor.PdfInspectResult.Error -> {
+                            try { tempFile.delete() } catch (_: Exception) {}
+                            _shrinkPdfUiState.value = ShrinkPdfUiState.Error(inspected.message)
+                        }
                     }
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
+                try { copiedTempFile?.delete() } catch (_: Exception) {}
                 throw ce
-            } catch (e: Exception) {
-                e.printStackTrace()
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                try { copiedTempFile?.delete() } catch (_: Exception) {}
                 _shrinkPdfUiState.value = ShrinkPdfUiState.Error(
-                    "Unable to open PDF: ${e.localizedMessage ?: e.message ?: "Unknown error"}"
+                    "Unable to open file: ${t.localizedMessage ?: t.message ?: "Unknown error"}"
                 )
             }
         }
@@ -4326,7 +3982,7 @@ class HomeViewModel(
             }
         } catch (_: Exception) {}
         val segment = uri.lastPathSegment?.substringAfterLast('/')?.trim()
-        return if (!segment.isNullOrBlank()) segment else "Document.pdf"
+        return if (!segment.isNullOrBlank()) segment else "Document"
     }
 
     fun runShrinkExistingPdf(
@@ -4334,45 +3990,78 @@ class HomeViewModel(
         targetSizeKb: Int,
         autoEnhance: Boolean,
         uploadToDrive: Boolean,
-        customOutputBaseName: String
+        customOutputBaseName: String,
+        outputAsPdf: Boolean = true
     ) {
         val current = _shrinkPdfUiState.value as? ShrinkPdfUiState.Selected ?: return
+        val isImageSource = current.sourceKind == ImageProcessor.ShrinkSourceKind.IMAGE
+        val finalOutputPdf = !isImageSource || outputAsPdf
+        val outExt = if (finalOutputPdf) "pdf" else "jpeg"
+        val outMimeType = if (finalOutputPdf) "application/pdf" else "image/jpeg"
+        val docTypeLabel = if (finalOutputPdf) "Compressed PDF" else "Compressed Image"
+
         // Transition synchronously before launching IO coroutine to prevent double-tap duplicate runs
         _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
             displayName = current.displayName,
             originalBytes = current.originalBytes,
             pageCount = current.pageCount,
             progressFraction = 0.05f,
-            statusLabel = "Preparing ${current.pageCount} page${if (current.pageCount == 1) "" else "s"}..."
+            statusLabel = if (isImageSource) {
+                "Preparing image for compression..."
+            } else {
+                "Preparing ${current.pageCount} page${if (current.pageCount == 1) "" else "s"}..."
+            },
+            sourceKind = current.sourceKind
         )
         shrinkPdfJob = viewModelScope.launch(Dispatchers.IO) {
             val safeTargetKb = targetSizeKb.coerceIn(15, 25_000)
             val sanitizedBase = customOutputBaseName
                 .trim()
-                .removeSuffix(".pdf")
-                .removeSuffix(".PDF")
+                .replace(Regex("\\.(pdf|jpe?g|png|webp)$", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("[^A-Za-z0-9._\\- ]"), "_")
                 .trim()
-                .ifEmpty { "Compressed_Document" }
+                .ifEmpty { if (finalOutputPdf) "Compressed_Document" else "Compressed_Image" }
             val uniqueSuffix = java.util.UUID.randomUUID().toString().take(4)
-            val finalFileName = "${sanitizedBase}_$uniqueSuffix.pdf"
+            val finalFileName = "${sanitizedBase}_$uniqueSuffix.$outExt"
             val outputFile = File(context.filesDir, finalFileName)
 
             try {
-                val outcome = ImageProcessor.compressExistingPdf(
-                    context = context,
-                    sourcePdfFile = current.tempSourceFile,
-                    outputPdfFile = outputFile,
-                    targetSizeKb = safeTargetKb,
-                    autoEnhance = autoEnhance
-                ) { progress, statusText ->
-                    _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
-                        displayName = current.displayName,
-                        originalBytes = current.originalBytes,
-                        pageCount = current.pageCount,
-                        progressFraction = progress,
-                        statusLabel = statusText
-                    )
+                val outcome = if (isImageSource) {
+                    ImageProcessor.compressExistingImage(
+                        context = context,
+                        sourceImageFile = current.tempSourceFile,
+                        outputFile = outputFile,
+                        targetSizeKb = safeTargetKb,
+                        outputAsPdf = finalOutputPdf,
+                        codec = "JPEG",
+                        autoEnhance = autoEnhance
+                    ) { progress, statusText ->
+                        _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
+                            displayName = current.displayName,
+                            originalBytes = current.originalBytes,
+                            pageCount = 1,
+                            progressFraction = progress,
+                            statusLabel = statusText,
+                            sourceKind = current.sourceKind
+                        )
+                    }
+                } else {
+                    ImageProcessor.compressExistingPdf(
+                        context = context,
+                        sourcePdfFile = current.tempSourceFile,
+                        outputPdfFile = outputFile,
+                        targetSizeKb = safeTargetKb,
+                        autoEnhance = autoEnhance
+                    ) { progress, statusText ->
+                        _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
+                            displayName = current.displayName,
+                            originalBytes = current.originalBytes,
+                            pageCount = current.pageCount,
+                            progressFraction = progress,
+                            statusLabel = statusText,
+                            sourceKind = current.sourceKind
+                        )
+                    }
                 }
 
                 when (outcome) {
@@ -4385,7 +4074,7 @@ class HomeViewModel(
                             context = context,
                             sourceFile = outcome.outputFile,
                             fileName = finalFileName,
-                            mimeType = "application/pdf"
+                            mimeType = outMimeType
                         )
 
                         val email = settingsRepository.googleEmail.first()
@@ -4409,7 +4098,12 @@ class HomeViewModel(
                                 originalBytes = current.originalBytes,
                                 pageCount = outcome.pageCount,
                                 progressFraction = 0.96f,
-                                statusLabel = "Uploading shrunk PDF to Google Drive..."
+                                statusLabel = if (finalOutputPdf) {
+                                    "Uploading shrunk PDF to Google Drive..."
+                                } else {
+                                    "Uploading shrunk image to Google Drive..."
+                                },
+                                sourceKind = current.sourceKind
                             )
 
                             isUploadedToDrive = try {
@@ -4433,14 +4127,15 @@ class HomeViewModel(
                                                 originalBytes = current.originalBytes,
                                                 pageCount = outcome.pageCount,
                                                 progressFraction = 0.97f,
-                                                statusLabel = statusMsg
+                                                statusLabel = statusMsg,
+                                                sourceKind = current.sourceKind
                                             )
                                         }
                                     ) { token ->
                                         GoogleDriveClient.uploadFile(
                                             accessToken = token,
                                             file = outcome.outputFile,
-                                            mimeType = "application/pdf",
+                                            mimeType = outMimeType,
                                             fileName = finalFileName,
                                             parentId = resolvedParentId
                                         )
@@ -4471,10 +4166,20 @@ class HomeViewModel(
                                 .apply()
                         }
 
+                        val keptSuggestedName = !current.suggestedOutputBaseName.isNullOrBlank() &&
+                            sanitizedBase.equals(current.suggestedOutputBaseName, ignoreCase = true)
                         val entity = DocumentEntity(
                             fileName = finalFileName,
-                            personName = sanitizedBase.replace("_", " "),
-                            documentType = "Compressed PDF",
+                            personName = if (keptSuggestedName && !current.detectedPersonName.isNullOrBlank()) {
+                                current.detectedPersonName
+                            } else {
+                                sanitizedBase.replace("_", " ")
+                            },
+                            documentType = if (keptSuggestedName && !current.detectedDocumentType.isNullOrBlank()) {
+                                current.detectedDocumentType
+                            } else {
+                                current.detectedDocumentType ?: docTypeLabel
+                            },
                             localFilePath = outcome.outputFile.absolutePath,
                             timestamp = System.currentTimeMillis(),
                             isUploaded = isUploadedToDrive,
@@ -4492,17 +4197,18 @@ class HomeViewModel(
                             fetchDriveFiles(context)
                         } else if (shouldAttemptDrive) {
                             autoRetryAttemptCount.set(0)
-                            scheduleAutoRetryPendingUploads(reason = "shrink_pdf_upload_failed", immediate = false)
+                            scheduleAutoRetryPendingUploads(reason = "shrink_file_upload_failed", immediate = false)
                         }
 
                         val finalKb = ((outcome.compressedBytes + 512L) / 1024L).coerceAtLeast(1L)
+                        val shortType = if (finalOutputPdf) "PDF" else "Image"
                         postStatusMessage(
                             if (isUploadedToDrive) {
-                                "Shrunk PDF to ${finalKb} KB & uploaded to Drive!"
+                                "Shrunk $shortType to ${finalKb} KB & uploaded to Drive!"
                             } else if (shouldAttemptDrive) {
-                                "Shrunk PDF to ${finalKb} KB — auto-uploading to Drive in background."
+                                "Shrunk $shortType to ${finalKb} KB — auto-uploading to Drive in background."
                             } else {
-                                "Shrunk PDF saved (${finalKb} KB) to Documents/Dasmo Scan"
+                                "Shrunk $shortType saved (${finalKb} KB) to Documents/Dasmo Scan"
                             },
                             if (!shouldAttemptDrive || isUploadedToDrive) StatusBannerTone.SUCCESS else StatusBannerTone.WARNING
                         )
@@ -4515,16 +4221,19 @@ class HomeViewModel(
                             savedFile = outcome.outputFile,
                             uploadRequested = shouldAttemptDrive,
                             isUploadedToDrive = isUploadedToDrive,
-                            driveFolderLabel = driveFolderLabel
+                            driveFolderLabel = driveFolderLabel,
+                            outputMimeType = outMimeType
                         )
                     }
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
+                try { outputFile.delete() } catch (_: Exception) {}
                 throw ce
-            } catch (e: Exception) {
-                e.printStackTrace()
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                try { outputFile.delete() } catch (_: Exception) {}
                 _shrinkPdfUiState.value = ShrinkPdfUiState.Error(
-                    "Shrink failed: ${e.localizedMessage ?: e.message ?: "Unknown error"}"
+                    "Shrink failed: ${t.localizedMessage ?: t.message ?: "Unknown error"}"
                 )
             }
         }

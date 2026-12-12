@@ -352,7 +352,7 @@ object DirectDctPdfEngine {
      * black/white/gray (so printed B&W text sheets & photocopies get Ghostscript-like chroma stripping
      * while color ID cards, blue stamps, red seals, and photos keep 100% rich color).
      */
-    private fun detectMonochromeDocument(bmp: Bitmap): Boolean {
+    internal fun detectMonochromeDocument(bmp: Bitmap): Boolean {
         val w = bmp.width
         val h = bmp.height
         if (w < 8 || h < 8) return false
@@ -384,7 +384,7 @@ object DirectDctPdfEngine {
      * paper/ink curve optimization. Inside JPEG YCbCr encoding, Cb and Cr become flat 128 blocks
      * which compress to ~0 bytes—delivering ~25-35% extra savings while keeping universal /DeviceRGB.
      */
-    private fun neutralizeMonochromeChroma(src: Bitmap): Bitmap {
+    internal fun neutralizeMonochromeChroma(src: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)

@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
@@ -60,8 +62,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import com.example.data.CompressionPresetSpec
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import com.example.data.ImageProcessor
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -94,7 +99,13 @@ sealed interface ShrinkPdfUiState {
         val tempSourceFile: File,
         val displayName: String,
         val originalBytes: Long,
-        val pageCount: Int
+        val pageCount: Int,
+        val sourceKind: ImageProcessor.ShrinkSourceKind = ImageProcessor.ShrinkSourceKind.PDF,
+        val imageWidthPx: Int = 0,
+        val imageHeightPx: Int = 0,
+        val suggestedOutputBaseName: String? = null,
+        val detectedPersonName: String? = null,
+        val detectedDocumentType: String? = null
     ) : ShrinkPdfUiState
 
     data class Compressing(
@@ -102,7 +113,8 @@ sealed interface ShrinkPdfUiState {
         val originalBytes: Long,
         val pageCount: Int,
         val progressFraction: Float,
-        val statusLabel: String
+        val statusLabel: String,
+        val sourceKind: ImageProcessor.ShrinkSourceKind = ImageProcessor.ShrinkSourceKind.PDF
     ) : ShrinkPdfUiState
 
     data class Completed(
@@ -113,7 +125,8 @@ sealed interface ShrinkPdfUiState {
         val savedFile: File,
         val uploadRequested: Boolean,
         val isUploadedToDrive: Boolean,
-        val driveFolderLabel: String
+        val driveFolderLabel: String,
+        val outputMimeType: String = "application/pdf"
     ) : ShrinkPdfUiState
 
     data class Error(val message: String) : ShrinkPdfUiState
@@ -123,17 +136,28 @@ sealed interface ShrinkPdfUiState {
 fun ShrinkPdfDialog(
     state: ShrinkPdfUiState,
     defaultTargetKb: Int,
+    customPresetsKb: List<Int> = CompressionPresetSpec.DEFAULT_PRESETS_KB,
     defaultAutoEnhance: Boolean,
     isGoogleSignedIn: Boolean,
     activeDriveFolderLabel: String,
+    onSaveCustomPreset: ((Int) -> Unit)? = null,
     onPdfPicked: (Uri) -> Unit,
-    onStartShrink: (targetSizeKb: Int, autoEnhance: Boolean, uploadToDrive: Boolean, outputBaseName: String) -> Unit,
+    onStartShrink: (
+        targetSizeKb: Int,
+        autoEnhance: Boolean,
+        uploadToDrive: Boolean,
+        outputBaseName: String,
+        outputAsPdf: Boolean
+    ) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val supportedMimeTypes = remember {
+        arrayOf("application/pdf", "image/jpeg", "image/png", "image/webp")
+    }
 
-    val pdfPickerLauncher = rememberLauncherForActivityResult(
+    val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
@@ -141,7 +165,9 @@ fun ShrinkPdfDialog(
         }
     }
 
-    val presetSizes = remember { listOf(50, 100, 150, 200, 300, 500, 1000) }
+    val presetSizes = remember(customPresetsKb) {
+        CompressionPresetSpec.normalizePresets(customPresetsKb)
+    }
 
     var targetKb by remember(state) {
         mutableIntStateOf(
@@ -149,23 +175,37 @@ fun ShrinkPdfDialog(
                 is ShrinkPdfUiState.Selected -> {
                     val origKb = ((state.originalBytes + 512L) / 1024L).toInt().coerceAtLeast(20)
                     when {
-                        origKb > 400 -> defaultTargetKb.coerceIn(50, 500)
+                        defaultTargetKb < origKb -> defaultTargetKb.coerceIn(15, 25000)
+                        origKb > 400 -> (origKb * 0.65f).roundToInt().coerceIn(50, 2000)
                         origKb > 200 -> 150
                         else -> (origKb * 0.6f).roundToInt().coerceIn(30, 200)
                     }
                 }
-                else -> defaultTargetKb.coerceIn(50, 1000)
+                else -> defaultTargetKb.coerceIn(15, 25000)
             }
         )
     }
     var customKbText by remember(state) { mutableStateOf(targetKb.toString()) }
     var autoEnhance by remember { mutableStateOf(defaultAutoEnhance) }
     var uploadToDrive by remember(isGoogleSignedIn) { mutableStateOf(isGoogleSignedIn) }
+    var outputAsPdf by remember(state) {
+        mutableStateOf(
+            when (state) {
+                is ShrinkPdfUiState.Selected -> state.sourceKind == ImageProcessor.ShrinkSourceKind.PDF
+                else -> true
+            }
+        )
+    }
     var outputBaseName by remember(state) {
         mutableStateOf(
             if (state is ShrinkPdfUiState.Selected) {
-                val base = state.displayName.substringBeforeLast(".").trim().ifEmpty { "Document" }
-                "${base}_shrunk"
+                val suggested = state.suggestedOutputBaseName?.trim()
+                if (!suggested.isNullOrEmpty()) {
+                    suggested
+                } else {
+                    val base = state.displayName.substringBeforeLast(".").trim().ifEmpty { "Document" }
+                    "${base}_shrunk"
+                }
             } else ""
         )
     }
@@ -228,13 +268,13 @@ fun ShrinkPdfDialog(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Shrink Any PDF",
+                            text = "Shrink Any PDF or Image",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.ExtraBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Ghostscript-grade compression for phone & WhatsApp PDFs",
+                            text = "Ghostscript-grade compression for phone & WhatsApp files",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -248,7 +288,7 @@ fun ShrinkPdfDialog(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
-                                contentDescription = "Close Shrink PDF",
+                                contentDescription = "Close Shrink Tool",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -264,7 +304,7 @@ fun ShrinkPdfDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("shrink_pdf_pick_button")
-                                .clickable { pdfPickerLauncher.launch(arrayOf("application/pdf")) }
+                                .clickable { filePickerLauncher.launch(supportedMimeTypes) }
                         ) {
                             Column(
                                 modifier = Modifier
@@ -273,35 +313,54 @@ fun ShrinkPdfDialog(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(62.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                                    contentAlignment = Alignment.Center
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.PictureAsPdf,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(34.dp)
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFFE53935).copy(alpha = 0.14f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PictureAsPdf,
+                                            contentDescription = null,
+                                            tint = Color(0xFFE53935),
+                                            modifier = Modifier.size(30.dp)
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Image,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(30.dp)
+                                        )
+                                    }
                                 }
                                 Text(
-                                    text = "Tap to Pick Any PDF",
+                                    text = "Tap to Pick Any PDF or Photo",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Select a large marksheet, Aadhaar, certificate, or WhatsApp PDF from Downloads to compress to an exact KB target.",
+                                    text = "Pick a large marksheet, Aadhaar, WhatsApp photo, or downloaded PDF to shrink straight to an exact KB target.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Button(
-                                    onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                                    onClick = { filePickerLauncher.launch(supportedMimeTypes) },
                                     shape = RoundedCornerShape(14.dp),
                                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
                                 ) {
@@ -311,7 +370,7 @@ fun ShrinkPdfDialog(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Browse Phone PDFs", fontWeight = FontWeight.Bold)
+                                    Text("Browse PDFs & Photos", fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -321,7 +380,7 @@ fun ShrinkPdfDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             ShrinkFeaturePill("Exact KB Limit", Modifier.weight(1f))
-                            ShrinkFeaturePill("Crisp Text", Modifier.weight(1f))
+                            ShrinkFeaturePill("PDF & JPEG", Modifier.weight(1f))
                             ShrinkFeaturePill("Drive Sync", Modifier.weight(1f))
                         }
                     }
@@ -336,7 +395,7 @@ fun ShrinkPdfDialog(
                         ) {
                             CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                             Text(
-                                text = "Inspecting PDF pages & size...",
+                                text = "Inspecting selected file...",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -346,6 +405,9 @@ fun ShrinkPdfDialog(
 
                     is ShrinkPdfUiState.Selected -> {
                         val originalKb = ((state.originalBytes + 512L) / 1024L).coerceAtLeast(1L)
+                        val isImageSource = state.sourceKind == ImageProcessor.ShrinkSourceKind.IMAGE
+                        val effectiveOutputPdf = if (isImageSource) outputAsPdf else true
+                        val outputExtension = if (effectiveOutputPdf) ".pdf" else ".jpeg"
 
                         // Selected File Summary Card
                         Card(
@@ -366,13 +428,19 @@ fun ShrinkPdfDialog(
                                     modifier = Modifier
                                         .size(42.dp)
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xFFE53935).copy(alpha = 0.15f)),
+                                        .background(
+                                            if (isImageSource) {
+                                                Color(0xFF00897B).copy(alpha = 0.16f)
+                                            } else {
+                                                Color(0xFFE53935).copy(alpha = 0.15f)
+                                            }
+                                        ),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.PictureAsPdf,
+                                        imageVector = if (isImageSource) Icons.Default.Image else Icons.Default.PictureAsPdf,
                                         contentDescription = null,
-                                        tint = Color(0xFFE53935),
+                                        tint = if (isImageSource) Color(0xFF00897B) else Color(0xFFE53935),
                                         modifier = Modifier.size(24.dp)
                                     )
                                 }
@@ -384,17 +452,79 @@ fun ShrinkPdfDialog(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val detailSubtitle = if (isImageSource && state.imageWidthPx > 0 && state.imageHeightPx > 0) {
+                                        "${formatFileBytes(state.originalBytes)}  •  ${state.imageWidthPx}×${state.imageHeightPx} px"
+                                    } else {
+                                        "${formatFileBytes(state.originalBytes)}  •  ${state.pageCount} page${if (state.pageCount == 1) "" else "s"}"
+                                    }
                                     Text(
-                                        text = "${formatFileBytes(state.originalBytes)}  •  ${state.pageCount} page${if (state.pageCount == 1) "" else "s"}",
+                                        text = detailSubtitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
                                 TextButton(
-                                    onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) }
+                                    onClick = { filePickerLauncher.launch(supportedMimeTypes) }
                                 ) {
                                     Text("Change", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        // Output Format Choice when compressing an Image
+                        if (isImageSource) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "OUTPUT FORMAT",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = !outputAsPdf,
+                                        onClick = { outputAsPdf = false },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Image,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = { Text("Image (JPEG)", fontWeight = FontWeight.Bold) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                            selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("shrink_output_jpeg_chip")
+                                    )
+                                    FilterChip(
+                                        selected = outputAsPdf,
+                                        onClick = { outputAsPdf = true },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.PictureAsPdf,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = { Text("Convert to PDF", fontWeight = FontWeight.Bold) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                            selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("shrink_output_pdf_chip")
+                                    )
                                 }
                             }
                         }
@@ -403,8 +533,8 @@ fun ShrinkPdfDialog(
                         OutlinedTextField(
                             value = outputBaseName,
                             onValueChange = { outputBaseName = it },
-                            label = { Text("Output PDF Name") },
-                            suffix = { Text(".pdf", fontWeight = FontWeight.Bold) },
+                            label = { Text(if (effectiveOutputPdf) "Output PDF Name" else "Output Image Name") },
+                            suffix = { Text(outputExtension, fontWeight = FontWeight.Bold) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
@@ -430,24 +560,16 @@ fun ShrinkPdfDialog(
                                 )
                             }
 
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(presetSizes) { preset ->
-                                    val label = if (preset >= 1000) "${preset / 1000} MB" else "$preset KB"
-                                    FilterChip(
-                                        selected = targetKb == preset,
-                                        onClick = {
-                                            targetKb = preset
-                                            customKbText = preset.toString()
-                                        },
-                                        label = { Text(label, fontWeight = FontWeight.Bold) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                                        ),
-                                        modifier = Modifier.testTag("shrink_pdf_preset_$preset")
-                                    )
-                                }
-                            }
+                            TargetSizePresetChipGroup(
+                                presetsKb = presetSizes,
+                                selectedKb = targetKb,
+                                onSelectPreset = { preset ->
+                                    targetKb = preset
+                                    customKbText = preset.toString()
+                                },
+                                wrapRows = false,
+                                tagPrefix = "shrink_pdf_preset"
+                            )
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -486,16 +608,39 @@ fun ShrinkPdfDialog(
                             val parsedCustomKb = customKbText.toIntOrNull()
                             val effectiveTargetKb = (parsedCustomKb ?: targetKb).coerceIn(15, 25000)
 
+                            if (onSaveCustomPreset != null &&
+                                parsedCustomKb != null &&
+                                parsedCustomKb in CompressionPresetSpec.MIN_PRESET_KB..CompressionPresetSpec.MAX_PRESET_KB &&
+                                parsedCustomKb !in presetSizes &&
+                                presetSizes.size < CompressionPresetSpec.MAX_PRESET_COUNT
+                            ) {
+                                TextButton(
+                                    onClick = { onSaveCustomPreset(parsedCustomKb) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("shrink_pdf_save_preset_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Save $parsedCustomKb KB to Presets", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+
                             if (parsedCustomKb != null && parsedCustomKb < 15) {
                                 Text(
-                                    text = "Minimum readable PDF target is 15 KB (will use 15 KB).",
+                                    text = "Minimum readable target is 15 KB (will use 15 KB).",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFFF9800),
                                     fontWeight = FontWeight.SemiBold
                                 )
                             } else if (effectiveTargetKb.toLong() >= originalKb) {
                                 Text(
-                                    text = "Tip: Original PDF is already ${originalKb} KB. Pick a smaller KB target to reduce size.",
+                                    text = "Tip: Original file is already ${originalKb} KB. Pick a smaller KB target to reduce size.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFFF9800),
                                     fontWeight = FontWeight.SemiBold
@@ -591,13 +736,19 @@ fun ShrinkPdfDialog(
 
                         // Primary CTA
                         val ctaTargetKb = (customKbText.toIntOrNull() ?: targetKb).coerceIn(15, 25000)
+                        val ctaLabel = when {
+                            isImageSource && effectiveOutputPdf -> "Convert & Shrink PDF to $ctaTargetKb KB"
+                            isImageSource -> "Shrink Image to $ctaTargetKb KB"
+                            else -> "Shrink PDF to $ctaTargetKb KB"
+                        }
                         Button(
                             onClick = {
                                 onStartShrink(
                                     ctaTargetKb,
                                     autoEnhance,
                                     uploadToDrive && isGoogleSignedIn,
-                                    outputBaseName
+                                    outputBaseName,
+                                    effectiveOutputPdf
                                 )
                             },
                             shape = RoundedCornerShape(16.dp),
@@ -613,7 +764,7 @@ fun ShrinkPdfDialog(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Shrink PDF to $ctaTargetKb KB",
+                                text = ctaLabel,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.ExtraBold
                             )
@@ -647,8 +798,13 @@ fun ShrinkPdfDialog(
                                     .clip(RoundedCornerShape(4.dp)),
                                 color = MaterialTheme.colorScheme.primary
                             )
+                            val metaLabel = if (state.sourceKind == ImageProcessor.ShrinkSourceKind.IMAGE) {
+                                "${state.displayName}  •  Image"
+                            } else {
+                                "${state.displayName}  •  ${state.pageCount} page${if (state.pageCount == 1) "" else "s"}"
+                            }
                             Text(
-                                text = "${state.displayName}  •  ${state.pageCount} page${if (state.pageCount == 1) "" else "s"}",
+                                text = metaLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -658,6 +814,7 @@ fun ShrinkPdfDialog(
                     }
 
                     is ShrinkPdfUiState.Completed -> {
+                        val isPdfOutput = state.outputMimeType.equals("application/pdf", ignoreCase = true)
                         val savedPercent = if (state.originalBytes > 0L) {
                             (((state.originalBytes - state.compressedBytes).toDouble() / state.originalBytes.toDouble()) * 100.0)
                                 .roundToInt()
@@ -682,7 +839,7 @@ fun ShrinkPdfDialog(
                                     modifier = Modifier.size(38.dp)
                                 )
                                 Text(
-                                    text = "PDF Compressed Successfully!",
+                                    text = if (isPdfOutput) "PDF Compressed Successfully!" else "Image Compressed Successfully!",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = MaterialTheme.colorScheme.onSurface
@@ -714,8 +871,13 @@ fun ShrinkPdfDialog(
                                         shape = RoundedCornerShape(999.dp),
                                         color = Color(0xFF00C853)
                                     ) {
+                                        val badgeSuffix = if (isPdfOutput) {
+                                            "${state.pageCount} PAGE${if (state.pageCount == 1) "" else "S"}"
+                                        } else {
+                                            "JPEG IMAGE"
+                                        }
                                         Text(
-                                            text = "$savedPercent% SMALLER  •  ${state.pageCount} PAGE${if (state.pageCount == 1) "" else "S"}",
+                                            text = "$savedPercent% SMALLER  •  $badgeSuffix",
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.ExtraBold,
                                             color = Color.White,
@@ -795,12 +957,13 @@ fun ShrinkPdfDialog(
                                             state.savedFile
                                         )
                                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "application/pdf"
+                                            type = state.outputMimeType
                                             putExtra(Intent.EXTRA_STREAM, uri)
                                             clipData = android.content.ClipData.newRawUri(state.outputFileName, uri)
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
-                                        val chooser = Intent.createChooser(shareIntent, "Share Compressed PDF").apply {
+                                        val chooserTitle = if (isPdfOutput) "Share Compressed PDF" else "Share Compressed Image"
+                                        val chooser = Intent.createChooser(shareIntent, chooserTitle).apply {
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
                                         context.startActivity(chooser)
@@ -819,13 +982,13 @@ fun ShrinkPdfDialog(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Share PDF", fontWeight = FontWeight.Bold)
+                                Text(if (isPdfOutput) "Share PDF" else "Share Image", fontWeight = FontWeight.Bold)
                             }
 
                             Button(
                                 onClick = {
                                     onReset()
-                                    pdfPickerLauncher.launch(arrayOf("application/pdf"))
+                                    filePickerLauncher.launch(supportedMimeTypes)
                                 },
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
@@ -874,12 +1037,12 @@ fun ShrinkPdfDialog(
                         Button(
                             onClick = {
                                 onReset()
-                                pdfPickerLauncher.launch(arrayOf("application/pdf"))
+                                filePickerLauncher.launch(supportedMimeTypes)
                             },
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Pick Another PDF", fontWeight = FontWeight.Bold)
+                            Text("Pick Another File", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
