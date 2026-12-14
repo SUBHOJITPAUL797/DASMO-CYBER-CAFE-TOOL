@@ -137,6 +137,7 @@ fun ShrinkPdfDialog(
     state: ShrinkPdfUiState,
     defaultTargetKb: Int,
     customPresetsKb: List<Int> = CompressionPresetSpec.DEFAULT_PRESETS_KB,
+    recentTargetSizesKb: List<Int> = emptyList(),
     defaultAutoEnhance: Boolean,
     isGoogleSignedIn: Boolean,
     activeDriveFolderLabel: String,
@@ -175,13 +176,19 @@ fun ShrinkPdfDialog(
                 is ShrinkPdfUiState.Selected -> {
                     val origKb = ((state.originalBytes + 512L) / 1024L).toInt().coerceAtLeast(20)
                     when {
-                        defaultTargetKb < origKb -> defaultTargetKb.coerceIn(15, 25000)
+                        defaultTargetKb < origKb -> defaultTargetKb.coerceIn(
+                            CompressionPresetSpec.MIN_PRESET_KB,
+                            CompressionPresetSpec.MAX_PRESET_KB
+                        )
                         origKb > 400 -> (origKb * 0.65f).roundToInt().coerceIn(50, 2000)
                         origKb > 200 -> 150
                         else -> (origKb * 0.6f).roundToInt().coerceIn(30, 200)
                     }
                 }
-                else -> defaultTargetKb.coerceIn(15, 25000)
+                else -> defaultTargetKb.coerceIn(
+                    CompressionPresetSpec.MIN_PRESET_KB,
+                    CompressionPresetSpec.MAX_PRESET_KB
+                )
             }
         )
     }
@@ -560,6 +567,16 @@ fun ShrinkPdfDialog(
                                 )
                             }
 
+                            LastUsedCompressSizeRow(
+                                recentSizesKb = recentTargetSizesKb,
+                                selectedKb = targetKb,
+                                onSelectSize = { recentKb ->
+                                    targetKb = recentKb
+                                    customKbText = recentKb.toString()
+                                },
+                                tagPrefix = "shrink_last_used"
+                            )
+
                             TargetSizePresetChipGroup(
                                 presetsKb = presetSizes,
                                 selectedKb = targetKb,
@@ -577,13 +594,14 @@ fun ShrinkPdfDialog(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Slider(
-                                    value = targetKb.toFloat().coerceIn(20f, 2000f),
+                                    value = targetKb.toFloat().coerceIn(CompressionPresetSpec.MIN_PRESET_KB.toFloat(), 2000f),
                                     onValueChange = { value ->
-                                        val snapped = ((value / 10f).roundToInt() * 10).coerceIn(20, 2000)
+                                        val snapped = ((value / 10f).roundToInt() * 10)
+                                            .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, 2000)
                                         targetKb = snapped
                                         customKbText = snapped.toString()
                                     },
-                                    valueRange = 20f..2000f,
+                                    valueRange = CompressionPresetSpec.MIN_PRESET_KB.toFloat()..2000f,
                                     modifier = Modifier.weight(1f)
                                 )
                                 OutlinedTextField(
@@ -592,7 +610,7 @@ fun ShrinkPdfDialog(
                                         val digits = input.filter { it.isDigit() }.take(5)
                                         customKbText = digits
                                         digits.toIntOrNull()?.let { parsed ->
-                                            if (parsed in 15..25000) {
+                                            if (parsed in CompressionPresetSpec.MIN_PRESET_KB..CompressionPresetSpec.MAX_PRESET_KB) {
                                                 targetKb = parsed
                                             }
                                         }
@@ -606,7 +624,10 @@ fun ShrinkPdfDialog(
                             }
 
                             val parsedCustomKb = customKbText.toIntOrNull()
-                            val effectiveTargetKb = (parsedCustomKb ?: targetKb).coerceIn(15, 25000)
+                            val effectiveTargetKb = (parsedCustomKb ?: targetKb).coerceIn(
+                                CompressionPresetSpec.MIN_PRESET_KB,
+                                CompressionPresetSpec.MAX_PRESET_KB
+                            )
 
                             if (onSaveCustomPreset != null &&
                                 parsedCustomKb != null &&
@@ -631,9 +652,9 @@ fun ShrinkPdfDialog(
                                 }
                             }
 
-                            if (parsedCustomKb != null && parsedCustomKb < 15) {
+                            if (parsedCustomKb != null && parsedCustomKb < CompressionPresetSpec.MIN_PRESET_KB) {
                                 Text(
-                                    text = "Minimum readable target is 15 KB (will use 15 KB).",
+                                    text = "Minimum readable target is ${CompressionPresetSpec.MIN_PRESET_KB} KB (will use ${CompressionPresetSpec.MIN_PRESET_KB} KB).",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFFF9800),
                                     fontWeight = FontWeight.SemiBold
@@ -735,7 +756,10 @@ fun ShrinkPdfDialog(
                         }
 
                         // Primary CTA
-                        val ctaTargetKb = (customKbText.toIntOrNull() ?: targetKb).coerceIn(15, 25000)
+                        val ctaTargetKb = (customKbText.toIntOrNull() ?: targetKb).coerceIn(
+                            CompressionPresetSpec.MIN_PRESET_KB,
+                            CompressionPresetSpec.MAX_PRESET_KB
+                        )
                         val ctaLabel = when {
                             isImageSource && effectiveOutputPdf -> "Convert & Shrink PDF to $ctaTargetKb KB"
                             isImageSource -> "Shrink Image to $ctaTargetKb KB"

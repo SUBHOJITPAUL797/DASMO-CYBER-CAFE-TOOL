@@ -36,7 +36,10 @@ import com.example.data.ImageProcessor
 import com.example.data.LocalDocumentOcrParser
 import com.example.data.LocalOcrRunner
 import com.example.data.PortalCaptureSpec
+import com.example.data.PortalDocumentPreset
 import com.example.data.PortalMimeMode
+import com.example.data.PortalPresetSpec
+import com.example.data.PortalRuleFormat
 import com.example.data.PortalSizeUnit
 import com.example.data.PresetMutationStatus
 import com.example.data.SettingsRepository
@@ -157,11 +160,24 @@ class PortalCaptureActivity : ComponentActivity() {
             var saveCopyToDasmo by remember { mutableStateOf(false) }
             var isFinalizing by remember { mutableStateOf(false) }
             var nameBeforeType by remember { mutableStateOf(true) }
+            var hasUserEditedTarget by remember { mutableStateOf(false) }
             var stage by remember { mutableStateOf<PortalCaptureStage>(PortalCaptureStage.ChoosingSource) }
             var hasActiveSource by remember { mutableStateOf(false) }
             val recentDocs = remember { mutableStateListOf<DocumentEntity>() }
             val customPresetsKb by settingsRepository.customSizePresetsKb.collectAsStateWithLifecycle(
                 initialValue = CompressionPresetSpec.DEFAULT_PRESETS_KB
+            )
+            val recentTargetSizesKb by settingsRepository.recentTargetSizesKb.collectAsStateWithLifecycle(
+                initialValue = emptyList()
+            )
+            val portalProfiles by settingsRepository.portalProfiles.collectAsStateWithLifecycle(
+                initialValue = emptyList()
+            )
+            val activePortalId by settingsRepository.activePortalId.collectAsStateWithLifecycle(
+                initialValue = null
+            )
+            val activePortalRuleId by settingsRepository.activePortalRuleId.collectAsStateWithLifecycle(
+                initialValue = null
             )
 
             fun persistSizePrefs(text: String, unit: PortalSizeUnit) {
@@ -208,6 +224,13 @@ class PortalCaptureActivity : ComponentActivity() {
                             PortalMimeMode.IMAGE_OR_PDF -> targetPdf
                         }
                         outputAsPdf = effectivePdf
+                        runCatching {
+                            val rawTypedKb = when (sizeUnit) {
+                                PortalSizeUnit.KB -> targetInputText.toIntOrNull()
+                                PortalSizeUnit.MB -> targetInputText.toDoubleOrNull()?.let { kotlin.math.round(it * 1000.0).toInt() }
+                            }
+                            settingsRepository.recordRecentTargetSize(rawTypedKb ?: targetKbBudget)
+                        }
 
                         val outcomeStage = withContext(Dispatchers.IO) {
                             val sessionDir = File(
@@ -383,6 +406,14 @@ class PortalCaptureActivity : ComponentActivity() {
                                 ImageProcessor.fixImageOrientation(applicationContext, uri, out)
                                 out
                             }
+                            val activeRuleDocHint = portalProfiles
+                                .find { it.id == activePortalId }
+                                ?.rules
+                                ?.find { it.id == activePortalRuleId }
+                                ?.docName
+                                ?.let { LocalDocumentOcrParser.sanitizeFileNameToken(it) }
+                                ?.takeIf { it.isNotBlank() }
+
                             if (runOcrNow) {
                                 val ocr = LocalOcrRunner.analyzeImageFile(copiedFiles.first())
                                 val cleanPerson = LocalDocumentOcrParser.sanitizePersonName(ocr.personName)
@@ -392,11 +423,16 @@ class PortalCaptureActivity : ComponentActivity() {
                                         LocalDocumentOcrParser.buildLocalFileNameBase(cleanPerson, cleanType, nameBeforeType)
                                     !cleanType.equals("Document", ignoreCase = true) ->
                                         LocalDocumentOcrParser.sanitizeFileNameToken(cleanType)
+                                    activeRuleDocHint != null -> activeRuleDocHint
                                     else -> "Portal_Scan"
                                 }
                                 Triple(copiedFiles, smartBase, cleanPerson to cleanType)
                             } else {
-                                Triple(copiedFiles, "Portal_Scan", "Unknown" to "Document")
+                                Triple(
+                                    copiedFiles,
+                                    activeRuleDocHint ?: "Portal_Scan",
+                                    "Unknown" to (activeRuleDocHint?.replace('_', ' ') ?: "Document")
+                                )
                             }
                         }
 
@@ -462,27 +498,50 @@ class PortalCaptureActivity : ComponentActivity() {
                             }
                         }
 
+                        val activeRuleDocHint = portalProfiles
+                            .find { it.id == activePortalId }
+                            ?.rules
+                            ?.find { it.id == activePortalRuleId }
+                            ?.docName
+                            ?.let { LocalDocumentOcrParser.sanitizeFileNameToken(it) }
+                            ?.takeIf { it.isNotBlank() }
+
                         if (actualIsPdf) {
-                            val rawBase = resolvedName.substringBeforeLast(".").trim().ifEmpty { "Portal_Document" }
-                            val sanitizedRawBase = LocalDocumentOcrParser.sanitizeFileNameToken(rawBase).ifEmpty { "Portal_Document" }
-                            val (smartBase, cleanPerson, cleanType) = if (runOcrNow) {
-                                val ocr = runCatching { LocalOcrRunner.analyzePdfFirstPage(tempFile) }.getOrNull()
-                                val p = ocr?.let { LocalDocumentOcrParser.sanitizePersonName(it.personName) } ?: "Unknown"
-                                val t = ocr?.let { LocalDocumentOcrParser.sanitizeDocumentType(it.documentType) } ?: "Document"
-                                val base = if (LocalDocumentOcrParser.isGenericCameraOrMessagingFileName(resolvedName)) {
-                                    when {
-                                        !p.equals("Unknown", ignoreCase = true) ->
-                                            LocalDocumentOcrParser.buildLocalFileNameBase(p, t, nameBeforeType)
-                                        !t.equals("Document", ignoreCase = true) ->
-                                            LocalDocumentOcrParser.sanitizeFileNameToken(t)
-                                        else -> sanitizedRawBase
+                            val (smartBase, cleanPerson, cleanType) = withContext(Dispatchers.IO) {
+                                val rawBase = resolvedName.substringBeforeLast(".").trim().ifEmpty { "Portal_Document" }
+                                val sanitizedRawBase = LocalDocumentOcrParser.sanitizeFileNameToken(rawBase)
+                                    .ifEmpty { activeRuleDocHint ?: "Portal_Document" }
+                                val isGenericName = LocalDocumentOcrParser.isGenericCameraOrMessagingFileName(resolvedName) ||
+                                    sanitizedRawBase == "Portal_Document" ||
+                                    sanitizedRawBase == "Document"
+                                if (runOcrNow) {
+                                    val ocr = runCatching { LocalOcrRunner.analyzePdfFirstPage(tempFile) }.getOrNull()
+                                    val p = ocr?.let { LocalDocumentOcrParser.sanitizePersonName(it.personName) } ?: "Unknown"
+                                    val t = ocr?.let { LocalDocumentOcrParser.sanitizeDocumentType(it.documentType) } ?: "Document"
+                                    val base = if (isGenericName) {
+                                        when {
+                                            !p.equals("Unknown", ignoreCase = true) ->
+                                                LocalDocumentOcrParser.buildLocalFileNameBase(p, t, nameBeforeType)
+                                            !t.equals("Document", ignoreCase = true) ->
+                                                LocalDocumentOcrParser.sanitizeFileNameToken(t)
+                                            activeRuleDocHint != null -> activeRuleDocHint
+                                            else -> sanitizedRawBase
+                                        }
+                                    } else {
+                                        sanitizedRawBase
                                     }
+                                    Triple(
+                                        base,
+                                        p,
+                                        t.takeUnless { it.equals("Document", ignoreCase = true) }
+                                            ?: activeRuleDocHint?.replace('_', ' ')
+                                            ?: "PDF Document"
+                                    )
                                 } else {
-                                    sanitizedRawBase
+                                    val chosenBase = if (isGenericName && activeRuleDocHint != null) activeRuleDocHint else sanitizedRawBase
+                                    val chosenType = activeRuleDocHint?.replace('_', ' ') ?: "PDF Document"
+                                    Triple(chosenBase, "Unknown", chosenType)
                                 }
-                                Triple(base, p, t)
-                            } else {
-                                Triple(sanitizedRawBase, "Unknown", "Document")
                             }
                             val desiredPdf = requestConfig.mimeMode != PortalMimeMode.IMAGE_ONLY
                             runCompressionFromSource(
@@ -490,34 +549,48 @@ class PortalCaptureActivity : ComponentActivity() {
                                     pdfFile = tempFile,
                                     baseName = smartBase,
                                     personName = cleanPerson,
-                                    documentType = cleanType.takeUnless { it.equals("Document", ignoreCase = true) } ?: "PDF Document"
+                                    documentType = cleanType
                                 ),
                                 targetPdf = desiredPdf,
                                 targetKbBudget = safeTargetKb,
                                 enhance = autoEnhance
                             )
                         } else {
-                            val sanitizedRawBase = LocalDocumentOcrParser.sanitizeFileNameToken(
-                                resolvedName.substringBeforeLast(".")
-                            ).ifEmpty { "Portal_Photo" }
-                            val (smartBase, cleanPerson, cleanType) = if (runOcrNow) {
-                                val ocr = LocalOcrRunner.analyzeImageFile(tempFile)
-                                val p = LocalDocumentOcrParser.sanitizePersonName(ocr.personName)
-                                val t = LocalDocumentOcrParser.sanitizeDocumentType(ocr.documentType)
-                                val base = if (LocalDocumentOcrParser.isGenericCameraOrMessagingFileName(resolvedName)) {
-                                    when {
-                                        !p.equals("Unknown", ignoreCase = true) ->
-                                            LocalDocumentOcrParser.buildLocalFileNameBase(p, t, nameBeforeType)
-                                        !t.equals("Document", ignoreCase = true) ->
-                                            LocalDocumentOcrParser.sanitizeFileNameToken(t)
-                                        else -> "Portal_Photo"
+                            val (smartBase, cleanPerson, cleanType) = withContext(Dispatchers.IO) {
+                                val sanitizedRawBase = LocalDocumentOcrParser.sanitizeFileNameToken(
+                                    resolvedName.substringBeforeLast(".")
+                                ).ifEmpty { activeRuleDocHint ?: "Portal_Photo" }
+                                val isGenericName = LocalDocumentOcrParser.isGenericCameraOrMessagingFileName(resolvedName) ||
+                                    sanitizedRawBase == "Portal_Photo" ||
+                                    sanitizedRawBase == "Document"
+                                if (runOcrNow) {
+                                    val ocr = LocalOcrRunner.analyzeImageFile(tempFile)
+                                    val p = LocalDocumentOcrParser.sanitizePersonName(ocr.personName)
+                                    val t = LocalDocumentOcrParser.sanitizeDocumentType(ocr.documentType)
+                                    val base = if (isGenericName) {
+                                        when {
+                                            !p.equals("Unknown", ignoreCase = true) ->
+                                                LocalDocumentOcrParser.buildLocalFileNameBase(p, t, nameBeforeType)
+                                            !t.equals("Document", ignoreCase = true) ->
+                                                LocalDocumentOcrParser.sanitizeFileNameToken(t)
+                                            activeRuleDocHint != null -> activeRuleDocHint
+                                            else -> "Portal_Photo"
+                                        }
+                                    } else {
+                                        sanitizedRawBase
                                     }
+                                    Triple(
+                                        base,
+                                        p,
+                                        t.takeUnless { it.equals("Document", ignoreCase = true) }
+                                            ?: activeRuleDocHint?.replace('_', ' ')
+                                            ?: "Document"
+                                    )
                                 } else {
-                                    sanitizedRawBase
+                                    val chosenBase = if (isGenericName && activeRuleDocHint != null) activeRuleDocHint else sanitizedRawBase
+                                    val chosenType = activeRuleDocHint?.replace('_', ' ') ?: "Document"
+                                    Triple(chosenBase, "Unknown", chosenType)
                                 }
-                                Triple(base, p, t)
-                            } else {
-                                Triple(sanitizedRawBase, "Unknown", "Document")
                             }
                             runCompressionFromSource(
                                 source = ActivePortalSource.ImagePages(
@@ -602,6 +675,29 @@ class PortalCaptureActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 autoEnhance = runCatching { settingsRepository.autoEnhanceEnabled.first() }.getOrDefault(true)
                 nameBeforeType = runCatching { settingsRepository.nameBeforeType.first() }.getOrDefault(true)
+                val initPortalId = runCatching { settingsRepository.activePortalId.first() }.getOrNull()
+                val initRuleId = runCatching { settingsRepository.activePortalRuleId.first() }.getOrNull()
+                val initProfiles = runCatching { settingsRepository.portalProfiles.first() }.getOrDefault(emptyList())
+                val initRule = if (!initPortalId.isNullOrBlank() && !initRuleId.isNullOrBlank()) {
+                    initProfiles.find { it.id == initPortalId }?.rules?.find { it.id == initRuleId }
+                } else null
+                if (!hasUserEditedTarget && initRule != null) {
+                    val useMb = initRule.targetKb >= 1000 && initRule.targetKb % 1000 == 0
+                    val unit = if (useMb) PortalSizeUnit.MB else PortalSizeUnit.KB
+                    val value = if (useMb) (initRule.targetKb / 1000).toDouble() else initRule.targetKb.toDouble()
+                    val text = value.toInt().toString()
+                    targetInputText = text
+                    sizeUnit = unit
+                    safeTargetKb = PortalCaptureSpec.computeSafeTargetKb(value, unit)
+                    persistSizePrefs(text, unit)
+                    if (requestConfig.mimeMode == PortalMimeMode.IMAGE_OR_PDF) {
+                        when (initRule.format) {
+                            PortalRuleFormat.PDF -> outputAsPdf = true
+                            PortalRuleFormat.JPEG -> outputAsPdf = false
+                            PortalRuleFormat.AUTO -> Unit
+                        }
+                    }
+                }
                 if (sharedStreamUri != null) {
                     handlePickedExternalUri(sharedStreamUri)
                 }
@@ -672,6 +768,10 @@ class PortalCaptureActivity : ComponentActivity() {
                     sizeUnit = sizeUnit,
                     safeTargetKb = safeTargetKb,
                     customPresetsKb = customPresetsKb,
+                    recentTargetSizesKb = recentTargetSizesKb,
+                    portalProfiles = portalProfiles,
+                    activePortalId = activePortalId,
+                    activePortalRuleId = activePortalRuleId,
                     outputAsPdf = outputAsPdf,
                     autoEnhance = autoEnhance,
                     enableLocalOcr = enableLocalOcr,
@@ -688,19 +788,37 @@ class PortalCaptureActivity : ComponentActivity() {
                             }
                         }
                         if (filtered.length <= 6) {
+                            hasUserEditedTarget = true
                             targetInputText = filtered
                             recomputeBudget(filtered, sizeUnit)
+                            val portalIdSnapshot = activePortalId
+                            val ruleIdSnapshot = activePortalRuleId
+                            if (portalIdSnapshot != null && ruleIdSnapshot != null) {
+                                val activeRule = portalProfiles.find { it.id == portalIdSnapshot }?.rules?.find { it.id == ruleIdSnapshot }
+                                val parsedKb = filtered.toDoubleOrNull()?.let { v ->
+                                    if (sizeUnit == PortalSizeUnit.MB) kotlin.math.round(v * 1000.0).toInt() else v.toInt()
+                                }
+                                if (activeRule != null && parsedKb != activeRule.targetKb) {
+                                    scope.launch { settingsRepository.setActivePortalSelection(portalIdSnapshot, null) }
+                                }
+                            }
                         }
                     },
                     onSelectPreset = { value, unit ->
+                        hasUserEditedTarget = true
                         val text = if (value % 1.0 == 0.0) value.toInt().toString() else value.toString()
                         targetInputText = text
                         sizeUnit = unit
                         safeTargetKb = PortalCaptureSpec.computeSafeTargetKb(value, unit)
                         persistSizePrefs(text, unit)
+                        val portalIdSnapshot = activePortalId
+                        if (portalIdSnapshot != null && activePortalRuleId != null) {
+                            scope.launch { settingsRepository.setActivePortalSelection(portalIdSnapshot, null) }
+                        }
                     },
                     onSelectUnit = { newUnit ->
                         if (newUnit != sizeUnit) {
+                            hasUserEditedTarget = true
                             val converted = PortalCaptureSpec.convertTargetBetweenUnits(
                                 currentText = targetInputText,
                                 fromUnit = sizeUnit,
@@ -709,6 +827,44 @@ class PortalCaptureActivity : ComponentActivity() {
                             sizeUnit = newUnit
                             targetInputText = converted
                             recomputeBudget(converted, newUnit)
+                            val portalIdSnapshot = activePortalId
+                            val ruleIdSnapshot = activePortalRuleId
+                            if (portalIdSnapshot != null && ruleIdSnapshot != null) {
+                                val activeRule = portalProfiles.find { it.id == portalIdSnapshot }?.rules?.find { it.id == ruleIdSnapshot }
+                                val parsedKb = converted.toDoubleOrNull()?.let { v ->
+                                    if (newUnit == PortalSizeUnit.MB) kotlin.math.round(v * 1000.0).toInt() else v.toInt()
+                                }
+                                if (activeRule != null && parsedKb != activeRule.targetKb) {
+                                    scope.launch { settingsRepository.setActivePortalSelection(portalIdSnapshot, null) }
+                                }
+                            }
+                        }
+                    },
+                    onSelectPortalProfile = { portalId ->
+                        scope.launch {
+                            settingsRepository.setActivePortalSelection(portalId, null)
+                        }
+                    },
+                    onSelectPortalDocumentRule = { portalId, rule ->
+                        hasUserEditedTarget = true
+                        val useMb = rule.targetKb >= 1000 && rule.targetKb % 1000 == 0
+                        val unit = if (useMb) PortalSizeUnit.MB else PortalSizeUnit.KB
+                        val value = if (useMb) (rule.targetKb / 1000).toDouble() else rule.targetKb.toDouble()
+                        val text = value.toInt().toString()
+                        targetInputText = text
+                        sizeUnit = unit
+                        safeTargetKb = PortalCaptureSpec.computeSafeTargetKb(value, unit)
+                        persistSizePrefs(text, unit)
+                        if (requestConfig.mimeMode == PortalMimeMode.IMAGE_OR_PDF) {
+                            when (rule.format) {
+                                PortalRuleFormat.PDF -> outputAsPdf = true
+                                PortalRuleFormat.JPEG -> outputAsPdf = false
+                                PortalRuleFormat.AUTO -> Unit
+                            }
+                        }
+                        scope.launch {
+                            settingsRepository.setActivePortalSelection(portalId, rule.id)
+                            settingsRepository.recordRecentTargetSize(rule.targetKb)
                         }
                     },
                     onSaveCustomPresetKb = { kb ->
@@ -724,6 +880,18 @@ class PortalCaptureActivity : ComponentActivity() {
                     },
                     onToggleOutputPdf = { wantPdf ->
                         outputAsPdf = wantPdf
+                        val portalIdSnapshot = activePortalId
+                        val ruleIdSnapshot = activePortalRuleId
+                        if (portalIdSnapshot != null && ruleIdSnapshot != null) {
+                            val activeRule = portalProfiles.find { it.id == portalIdSnapshot }?.rules?.find { it.id == ruleIdSnapshot }
+                            val formatConflicts = activeRule != null && (
+                                (activeRule.format == PortalRuleFormat.PDF && !wantPdf) ||
+                                    (activeRule.format == PortalRuleFormat.JPEG && wantPdf)
+                                )
+                            if (formatConflicts) {
+                                scope.launch { settingsRepository.setActivePortalSelection(portalIdSnapshot, null) }
+                            }
+                        }
                     },
                     onToggleAutoEnhance = { autoEnhance = it },
                     onToggleEnableLocalOcr = { enabled ->

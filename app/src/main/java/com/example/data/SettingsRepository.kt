@@ -31,11 +31,36 @@ class SettingsRepository(private val context: Context) {
     private val PASSPORT_DRIVE_FOLDER_ID = stringPreferencesKey("passport_drive_folder_id")
     private val PASSPORT_DRIVE_FOLDER_NAME = stringPreferencesKey("passport_drive_folder_name")
     private val CUSTOM_SIZE_PRESETS_KB = stringPreferencesKey("custom_size_presets_kb")
+    private val RECENT_TARGET_SIZES_KB = stringPreferencesKey("recent_target_sizes_kb")
+    private val PORTAL_PROFILES_JSON = stringPreferencesKey("portal_profiles_json")
+    private val ACTIVE_PORTAL_ID = stringPreferencesKey("active_portal_id")
+    private val ACTIVE_PORTAL_RULE_ID = stringPreferencesKey("active_portal_rule_id")
+    private val PRINT_DRIVE_FOLDER_ID = stringPreferencesKey("print_drive_folder_id")
+    private val PRINT_DRIVE_FOLDER_NAME = stringPreferencesKey("print_drive_folder_name")
 
     val customSizePresetsKb: Flow<List<Int>> = context.dataStore.data
         .map { preferences ->
             CompressionPresetSpec.parseStoredPresets(preferences[CUSTOM_SIZE_PRESETS_KB])
         }
+
+    val recentTargetSizesKb: Flow<List<Int>> = context.dataStore.data
+        .map { preferences ->
+            val currentTarget = (preferences[TARGET_SIZE_KB] ?: 500)
+                .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+            val parsed = CompressionPresetSpec.parseRecentSizes(preferences[RECENT_TARGET_SIZES_KB])
+            parsed.ifEmpty { listOf(currentTarget) }
+        }
+
+    val portalProfiles: Flow<List<PortalProfile>> = context.dataStore.data
+        .map { preferences ->
+            PortalPresetSpec.parseProfiles(preferences[PORTAL_PROFILES_JSON])
+        }
+
+    val activePortalId: Flow<String?> = context.dataStore.data
+        .map { preferences -> preferences[ACTIVE_PORTAL_ID] }
+
+    val activePortalRuleId: Flow<String?> = context.dataStore.data
+        .map { preferences -> preferences[ACTIVE_PORTAL_RULE_ID] }
 
     val passportTargetSizeKb: Flow<Int> = context.dataStore.data
         .map { preferences ->
@@ -50,6 +75,16 @@ class SettingsRepository(private val context: Context) {
     val passportDriveFolderName: Flow<String?> = context.dataStore.data
         .map { preferences ->
             preferences[PASSPORT_DRIVE_FOLDER_NAME]
+        }
+
+    val printDriveFolderId: Flow<String?> = context.dataStore.data
+        .map { preferences ->
+            preferences[PRINT_DRIVE_FOLDER_ID]
+        }
+
+    val printDriveFolderName: Flow<String?> = context.dataStore.data
+        .map { preferences ->
+            preferences[PRINT_DRIVE_FOLDER_NAME]
         }
 
     val batchPagesPerDoc: Flow<Int> = context.dataStore.data
@@ -123,8 +158,21 @@ class SettingsRepository(private val context: Context) {
         }
 
     suspend fun setTargetSizeKb(size: Int) {
+        val safeKb = size.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
         context.dataStore.edit { preferences ->
-            preferences[TARGET_SIZE_KB] = size
+            preferences[TARGET_SIZE_KB] = safeKb
+            val existingRecent = CompressionPresetSpec.parseRecentSizes(preferences[RECENT_TARGET_SIZES_KB])
+            val updatedRecent = CompressionPresetSpec.recordRecentSize(existingRecent, safeKb)
+            preferences[RECENT_TARGET_SIZES_KB] = CompressionPresetSpec.serializeRecentSizes(updatedRecent)
+        }
+    }
+
+    suspend fun recordRecentTargetSize(sizeKb: Int) {
+        val safeKb = sizeKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+        context.dataStore.edit { preferences ->
+            val existingRecent = CompressionPresetSpec.parseRecentSizes(preferences[RECENT_TARGET_SIZES_KB])
+            val updatedRecent = CompressionPresetSpec.recordRecentSize(existingRecent, safeKb)
+            preferences[RECENT_TARGET_SIZES_KB] = CompressionPresetSpec.serializeRecentSizes(updatedRecent)
         }
     }
 
@@ -225,6 +273,20 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun setPrintDriveFolder(id: String, name: String) {
+        context.dataStore.edit { preferences ->
+            preferences[PRINT_DRIVE_FOLDER_ID] = id.ifBlank { "root" }
+            preferences[PRINT_DRIVE_FOLDER_NAME] = name.ifBlank { "My Drive" }
+        }
+    }
+
+    suspend fun clearPrintDriveFolder() {
+        context.dataStore.edit { preferences ->
+            preferences.remove(PRINT_DRIVE_FOLDER_ID)
+            preferences.remove(PRINT_DRIVE_FOLDER_NAME)
+        }
+    }
+
     suspend fun addCustomSizePreset(sizeKb: Int): PresetMutationResult {
         var result = PresetMutationResult(
             presets = CompressionPresetSpec.DEFAULT_PRESETS_KB,
@@ -274,6 +336,113 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { preferences ->
             preferences.remove(CUSTOM_SIZE_PRESETS_KB)
         }
+    }
+
+    suspend fun setActivePortalSelection(portalId: String?, ruleId: String?) {
+        context.dataStore.edit { preferences ->
+            if (portalId.isNullOrBlank()) {
+                preferences.remove(ACTIVE_PORTAL_ID)
+            } else {
+                preferences[ACTIVE_PORTAL_ID] = portalId
+            }
+            if (ruleId.isNullOrBlank()) {
+                preferences.remove(ACTIVE_PORTAL_RULE_ID)
+            } else {
+                preferences[ACTIVE_PORTAL_RULE_ID] = ruleId
+            }
+        }
+    }
+
+    suspend fun addPortalProfile(portalName: String): PortalPresetMutationResult {
+        var result = PortalPresetMutationResult(emptyList(), PortalPresetMutationStatus.NOT_FOUND)
+        context.dataStore.edit { preferences ->
+            val current = PortalPresetSpec.parseProfiles(preferences[PORTAL_PROFILES_JSON])
+            result = PortalPresetSpec.addPortal(current, portalName)
+            if (result.status == PortalPresetMutationStatus.SUCCESS) {
+                preferences[PORTAL_PROFILES_JSON] = PortalPresetSpec.serializeProfiles(result.profiles)
+            }
+        }
+        return result
+    }
+
+    suspend fun renamePortalProfile(portalId: String, newName: String): PortalPresetMutationResult {
+        var result = PortalPresetMutationResult(emptyList(), PortalPresetMutationStatus.NOT_FOUND)
+        context.dataStore.edit { preferences ->
+            val current = PortalPresetSpec.parseProfiles(preferences[PORTAL_PROFILES_JSON])
+            result = PortalPresetSpec.renamePortal(current, portalId, newName)
+            if (result.status == PortalPresetMutationStatus.SUCCESS) {
+                preferences[PORTAL_PROFILES_JSON] = PortalPresetSpec.serializeProfiles(result.profiles)
+            }
+        }
+        return result
+    }
+
+    suspend fun removePortalProfile(portalId: String): PortalPresetMutationResult {
+        var result = PortalPresetMutationResult(emptyList(), PortalPresetMutationStatus.NOT_FOUND)
+        context.dataStore.edit { preferences ->
+            val current = PortalPresetSpec.parseProfiles(preferences[PORTAL_PROFILES_JSON])
+            result = PortalPresetSpec.removePortal(current, portalId)
+            if (result.status == PortalPresetMutationStatus.SUCCESS) {
+                preferences[PORTAL_PROFILES_JSON] = PortalPresetSpec.serializeProfiles(result.profiles)
+                if (preferences[ACTIVE_PORTAL_ID] == portalId) {
+                    preferences.remove(ACTIVE_PORTAL_ID)
+                    preferences.remove(ACTIVE_PORTAL_RULE_ID)
+                }
+            }
+        }
+        return result
+    }
+
+    suspend fun upsertPortalDocumentRule(
+        portalId: String,
+        ruleId: String?,
+        docName: String,
+        targetKb: Int,
+        format: PortalRuleFormat
+    ): PortalPresetMutationResult {
+        var result = PortalPresetMutationResult(emptyList(), PortalPresetMutationStatus.NOT_FOUND)
+        context.dataStore.edit { preferences ->
+            val current = PortalPresetSpec.parseProfiles(preferences[PORTAL_PROFILES_JSON])
+            result = PortalPresetSpec.upsertDocumentRule(
+                current = current,
+                portalId = portalId,
+                ruleId = ruleId,
+                docName = docName,
+                targetKb = targetKb,
+                format = format
+            )
+            if (result.status == PortalPresetMutationStatus.SUCCESS) {
+                preferences[PORTAL_PROFILES_JSON] = PortalPresetSpec.serializeProfiles(result.profiles)
+            }
+        }
+        return result
+    }
+
+    suspend fun removePortalDocumentRule(portalId: String, ruleId: String): PortalPresetMutationResult {
+        var result = PortalPresetMutationResult(emptyList(), PortalPresetMutationStatus.NOT_FOUND)
+        context.dataStore.edit { preferences ->
+            val current = PortalPresetSpec.parseProfiles(preferences[PORTAL_PROFILES_JSON])
+            result = PortalPresetSpec.removeDocumentRule(current, portalId, ruleId)
+            if (result.status == PortalPresetMutationStatus.SUCCESS) {
+                preferences[PORTAL_PROFILES_JSON] = PortalPresetSpec.serializeProfiles(result.profiles)
+                if (preferences[ACTIVE_PORTAL_RULE_ID] == ruleId) {
+                    preferences.remove(ACTIVE_PORTAL_RULE_ID)
+                }
+            }
+        }
+        return result
+    }
+
+    suspend fun loadStarterEDistrictPortal(): PortalPresetMutationResult {
+        var result = PortalPresetMutationResult(emptyList(), PortalPresetMutationStatus.NOT_FOUND)
+        context.dataStore.edit { preferences ->
+            val current = PortalPresetSpec.parseProfiles(preferences[PORTAL_PROFILES_JSON])
+            result = PortalPresetSpec.addStarterEDistrictProfile(current)
+            if (result.status == PortalPresetMutationStatus.SUCCESS) {
+                preferences[PORTAL_PROFILES_JSON] = PortalPresetSpec.serializeProfiles(result.profiles)
+            }
+        }
+        return result
     }
 }
 

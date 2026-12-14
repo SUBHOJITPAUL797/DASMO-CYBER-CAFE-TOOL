@@ -26,6 +26,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -69,7 +71,10 @@ import com.example.ui.AuthGuardScreen
 import com.example.ui.AdminDashboardScreen
 import com.example.ui.AppUser
 import com.example.ui.AutoRetrySyncState
+import com.example.ui.HomeQuickCompressPresetsPanel
+import com.example.ui.LastUsedCompressSizeRow
 import com.example.ui.ManagePresetsDialog
+import com.example.ui.SettingsPortalPresetsCard
 import com.example.ui.SettingsPresetManagerSection
 import com.example.ui.ShrinkPdfDialog
 import com.example.ui.TargetSizePresetChipGroup
@@ -137,7 +142,8 @@ enum class AppScreenTab {
     SYNC,
     APPROVALS,
     SETTINGS,
-    PASSPORT
+    PASSPORT,
+    PRINT_STUDIO
 }
 
 sealed interface BottomNavEntry {
@@ -197,12 +203,18 @@ sealed interface CustomRegroupModalState {
 enum class FolderPickerPurpose {
     DEFAULT_SYNC_FOLDER,
     MERGE_DESTINATION_FOLDER,
-    PASSPORT_DESTINATION_FOLDER
+    PASSPORT_DESTINATION_FOLDER,
+    PRINT_DESTINATION_FOLDER
 }
 
 sealed interface PassportDriveSelection {
     data object DefaultSyncFolder : PassportDriveSelection
     data class CustomFolder(val folderId: String?, val folderName: String) : PassportDriveSelection
+}
+
+sealed interface PrintDriveSelection {
+    data object DefaultSyncFolder : PrintDriveSelection
+    data class CustomFolder(val folderId: String?, val folderName: String) : PrintDriveSelection
 }
 
 sealed interface NewFolderInputState {
@@ -259,6 +271,7 @@ sealed interface DashboardOverlayModal {
     data class MergeToPdf(val mergeState: MergeDialogState) : DashboardOverlayModal
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun MainScreen(
     viewModel: HomeViewModel,
@@ -269,6 +282,10 @@ fun MainScreen(
     val documents by viewModel.documents.collectAsStateWithLifecycle()
     val targetSizeKb by viewModel.targetSizeKb.collectAsStateWithLifecycle()
     val customSizePresetsKb by viewModel.customSizePresetsKb.collectAsStateWithLifecycle()
+    val recentTargetSizesKb by viewModel.recentTargetSizesKb.collectAsStateWithLifecycle()
+    val portalProfiles by viewModel.portalProfiles.collectAsStateWithLifecycle()
+    val activePortalId by viewModel.activePortalId.collectAsStateWithLifecycle()
+    val activePortalRuleId by viewModel.activePortalRuleId.collectAsStateWithLifecycle()
     val passportTargetSizeKb by viewModel.passportTargetSizeKb.collectAsStateWithLifecycle()
     val imageFormat by viewModel.imageFormat.collectAsStateWithLifecycle()
     val compressionCodec by viewModel.compressionCodec.collectAsStateWithLifecycle()
@@ -307,6 +324,8 @@ fun MainScreen(
     val driveFolderName by viewModel.driveFolderName.collectAsStateWithLifecycle()
     val passportDriveFolderId by viewModel.passportDriveFolderId.collectAsStateWithLifecycle()
     val passportDriveFolderName by viewModel.passportDriveFolderName.collectAsStateWithLifecycle()
+    val printDriveFolderId by viewModel.printDriveFolderId.collectAsStateWithLifecycle()
+    val printDriveFolderName by viewModel.printDriveFolderName.collectAsStateWithLifecycle()
     val targetSubfolder by viewModel.targetSubfolder.collectAsStateWithLifecycle()
     val subfolderAtLastSizeChange by viewModel.subfolderAtLastSizeChange.collectAsStateWithLifecycle()
 
@@ -343,9 +362,28 @@ fun MainScreen(
             folderName = passportDriveSelection.folderName
         )
     }
+    val printDriveSelection: PrintDriveSelection = if (!printDriveFolderId.isNullOrBlank()) {
+        PrintDriveSelection.CustomFolder(
+            folderId = printDriveFolderId,
+            folderName = printDriveFolderName?.ifBlank { "My Drive" } ?: "My Drive"
+        )
+    } else {
+        PrintDriveSelection.DefaultSyncFolder
+    }
+    val printDriveTarget = when (printDriveSelection) {
+        is PrintDriveSelection.DefaultSyncFolder -> com.example.ui.PrintDriveTarget(
+            folderId = driveFolderId,
+            folderName = driveFolderName.ifBlank { "My Drive" }
+        )
+        is PrintDriveSelection.CustomFolder -> com.example.ui.PrintDriveTarget(
+            folderId = printDriveSelection.folderId,
+            folderName = printDriveSelection.folderName
+        )
+    }
     var scanFlowModalState by remember { mutableStateOf<ScanFlowModalState>(ScanFlowModalState.None) }
     var fabMenuState by remember { mutableStateOf(FabMenuState.COLLAPSED) }
     var activeTab by remember { mutableStateOf(AppScreenTab.DASHBOARD) }
+    var scrollSettingsToPortalsPending by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var capturesSearchQuery by remember { mutableStateOf("") }
     var capturesFilterMode by remember { mutableStateOf(CapturesFilterMode.ALL) }
@@ -752,6 +790,7 @@ fun MainScreen(
     @OptIn(ExperimentalMaterial3Api::class)
     Scaffold(
         topBar = {
+            if (activeTab != AppScreenTab.PRINT_STUDIO) {
             Surface(
                 tonalElevation = 4.dp,
                 shadowElevation = 2.dp,
@@ -882,8 +921,10 @@ fun MainScreen(
                     }
                 }
             }
+            }
         },
         bottomBar = {
+            if (activeTab != AppScreenTab.PRINT_STUDIO) {
             Surface(
                 tonalElevation = 8.dp,
                 shadowElevation = 6.dp,
@@ -965,6 +1006,7 @@ fun MainScreen(
                         }
                     }
                 }
+            }
             }
         },
         floatingActionButton = {
@@ -1349,6 +1391,63 @@ fun MainScreen(
                                         )
                                     }
                                 }
+
+                                // 7. Print Studio (A4 ID Front+Back, Single Card & Full A4 -> Dedicated PC Print Folder)
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = Color(0xFFFF6D3A).copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, Color(0xFFFF6D3A).copy(alpha = 0.42f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("dashboard_print_studio_button")
+                                        .clickable {
+                                            activeTab = AppScreenTab.PRINT_STUDIO
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(Color(0xFFFF6D3A).copy(alpha = 0.22f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Print,
+                                                contentDescription = "Print Studio",
+                                                tint = Color(0xFFFF6D3A),
+                                                modifier = Modifier.size(21.dp)
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "ID Card & A4 Print Studio",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "Auto-crop Front+Back equal on A4 • Protect faces • Sync to Print Folder",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.ChevronRight,
+                                            contentDescription = null,
+                                            tint = Color(0xFFFF6D3A),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -1362,6 +1461,7 @@ fun MainScreen(
                                 state = shrinkPdfUiState,
                                 defaultTargetKb = targetSizeKb,
                                 customPresetsKb = customSizePresetsKb,
+                                recentTargetSizesKb = recentTargetSizesKb,
                                 defaultAutoEnhance = autoEnhanceEnabled,
                                 isGoogleSignedIn = !googleEmail.isNullOrBlank(),
                                 activeDriveFolderLabel = activeShrinkDriveLabel,
@@ -1828,6 +1928,24 @@ fun MainScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
+
+                                // Auto-Updating Last Used Size Strip + Portal / Quick Presets Bar
+                                HomeQuickCompressPresetsPanel(
+                                    targetSizeKb = targetSizeKb,
+                                    recentTargetSizesKb = recentTargetSizesKb,
+                                    customPresetsKb = customSizePresetsKb,
+                                    portalProfiles = portalProfiles,
+                                    activePortalId = activePortalId,
+                                    activePortalRuleId = activePortalRuleId,
+                                    onSelectTargetKb = { kb -> viewModel.updateTargetSize(kb) },
+                                    onSelectPortal = { portalId -> viewModel.selectActivePortal(portalId) },
+                                    onSelectPortalRule = { portalId, rule -> viewModel.applyPortalDocumentRule(portalId, rule) },
+                                    onOpenCustomSizeDialog = { activeOverlayModal = DashboardOverlayModal.SizeDialog(targetSizeKb.toString()) },
+                                    onOpenPortalSettings = {
+                                        scrollSettingsToPortalsPending = true
+                                        activeTab = AppScreenTab.SETTINGS
+                                    }
+                                )
 
                                 // Streamlined Workflow Switches
                                 Card(
@@ -2363,6 +2481,32 @@ fun MainScreen(
                                 targetFolderName = passportDriveTarget.folderName,
                                 uploadToDrive = uploadToDrive,
                                 sheetPhotoCount = copyCount,
+                                onResult = onResult
+                            )
+                        }
+                    )
+                }
+                AppScreenTab.PRINT_STUDIO -> {
+                    com.example.ui.PrintStudioScreen(
+                        onBack = { activeTab = AppScreenTab.DASHBOARD },
+                        googleEmail = googleEmail,
+                        driveTarget = printDriveTarget,
+                        isCustomDriveFolder = printDriveSelection is PrintDriveSelection.CustomFolder,
+                        onResetDriveFolderToDefault = {
+                            viewModel.resetPrintDriveFolder()
+                        },
+                        onChooseDriveFolder = {
+                            activeFolderPickerState = ActiveFolderPickerState.Open(FolderPickerPurpose.PRINT_DESTINATION_FOLDER)
+                        },
+                        onSaveAndUploadPrintPdf = { tempPdfFile, jobTitle, pageCount, uploadToDrive, onResult ->
+                            viewModel.saveAndUploadPrintPdf(
+                                context = context,
+                                sourcePdfFile = tempPdfFile,
+                                customJobTitle = jobTitle,
+                                pageCount = pageCount,
+                                targetFolderId = printDriveTarget.folderId,
+                                targetFolderName = printDriveTarget.folderName,
+                                uploadToDrive = uploadToDrive,
                                 onResult = onResult
                             )
                         }
@@ -3000,6 +3144,14 @@ fun MainScreen(
                 }
                 AppScreenTab.SETTINGS -> {
                     val scrollState = rememberScrollState()
+                    val portalPresetsBringIntoView = remember { BringIntoViewRequester() }
+                    LaunchedEffect(scrollSettingsToPortalsPending) {
+                        if (scrollSettingsToPortalsPending) {
+                            kotlinx.coroutines.delay(80L)
+                            portalPresetsBringIntoView.bringIntoView()
+                            scrollSettingsToPortalsPending = false
+                        }
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -3506,6 +3658,31 @@ fun MainScreen(
                             }
                         }
 
+                        // 3.5 Portal-Wise Document Presets Card (e.g. e-District -> Aadhaar 150 KB, Income 200 KB)
+                        SettingsPortalPresetsCard(
+                            portalProfiles = portalProfiles,
+                            activePortalId = activePortalId,
+                            activePortalRuleId = activePortalRuleId,
+                            onAddPortal = { name, onRes -> viewModel.addPortalProfile(name, autoSelect = true, onResult = onRes) },
+                            onRenamePortal = { id, newName, onRes -> viewModel.renamePortalProfile(id, newName, onResult = onRes) },
+                            onRemovePortal = { id, onRes -> viewModel.removePortalProfile(id, onResult = onRes) },
+                            onUpsertRule = { portalId, ruleId, docName, targetKb, format, onRes ->
+                                viewModel.upsertPortalDocumentRule(
+                                    portalId = portalId,
+                                    ruleId = ruleId,
+                                    docName = docName,
+                                    targetKb = targetKb,
+                                    format = format,
+                                    applyImmediately = false,
+                                    onResult = onRes
+                                )
+                            },
+                            onRemoveRule = { portalId, ruleId, onRes -> viewModel.removePortalDocumentRule(portalId, ruleId, onResult = onRes) },
+                            onApplyRule = { portalId, rule -> viewModel.applyPortalDocumentRule(portalId, rule) },
+                            onLoadStarterEDistrict = { onRes -> viewModel.loadStarterEDistrictPortal(onResult = onRes) },
+                            modifier = Modifier.bringIntoViewRequester(portalPresetsBringIntoView)
+                        )
+
                         // 4. Google Account & Device Info Card
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -3621,6 +3798,16 @@ fun MainScreen(
                             Text("Edit Presets", fontWeight = FontWeight.SemiBold)
                         }
                     }
+
+                    LastUsedCompressSizeRow(
+                        recentSizesKb = recentTargetSizesKb,
+                        selectedKb = parsedRaw,
+                        onSelectSize = { recentKb ->
+                            viewModel.updateTargetSize(recentKb)
+                            activeOverlayModal = DashboardOverlayModal.None
+                        },
+                        tagPrefix = "size_dialog_last_used"
+                    )
 
                     TargetSizePresetChipGroup(
                         presetsKb = customSizePresetsKb,
@@ -4889,6 +5076,13 @@ fun MainScreen(
                         )
                     )
 
+                    LastUsedCompressSizeRow(
+                        recentSizesKb = recentTargetSizesKb,
+                        selectedKb = tempTargetSize.toIntOrNull(),
+                        onSelectSize = { recentKb -> tempTargetSize = recentKb.toString() },
+                        tagPrefix = "confirm_last_used"
+                    )
+
                     TargetSizePresetChipGroup(
                         presetsKb = customSizePresetsKb,
                         selectedKb = tempTargetSize.toIntOrNull(),
@@ -5119,6 +5313,7 @@ fun MainScreen(
                 Text(
                     text = when (currentFolderPickerPurpose) {
                         FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER -> "Select Passport Drive Folder"
+                        FolderPickerPurpose.PRINT_DESTINATION_FOLDER -> "Select Print Drive Folder"
                         FolderPickerPurpose.MERGE_DESTINATION_FOLDER -> "Select Merged PDF Folder"
                         FolderPickerPurpose.DEFAULT_SYNC_FOLDER -> "Select Drive Destination"
                     },
@@ -5134,6 +5329,7 @@ fun MainScreen(
                     Text(
                         text = when (currentFolderPickerPurpose) {
                             FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER -> "Choose or create the Google Drive folder where your Passport photos and 4×6 print sheets will be uploaded."
+                            FolderPickerPurpose.PRINT_DESTINATION_FOLDER -> "Choose or create the Google Drive folder where Print Studio A4 PDFs will be saved for PC printing."
                             FolderPickerPurpose.MERGE_DESTINATION_FOLDER -> "Choose or create the Google Drive folder for your merged PDF document."
                             FolderPickerPurpose.DEFAULT_SYNC_FOLDER -> "Decide where to store your PDFs and scanned images. Navigate, click to enter subfolders, or create new ones."
                         },
@@ -5445,6 +5641,12 @@ fun MainScreen(
                             }
                             FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER -> {
                                 viewModel.updatePassportDriveFolder(
+                                    folderId = currentFolderId.ifBlank { "root" },
+                                    folderName = currentFolderName.ifBlank { "My Drive" }
+                                )
+                            }
+                            FolderPickerPurpose.PRINT_DESTINATION_FOLDER -> {
+                                viewModel.updatePrintDriveFolder(
                                     folderId = currentFolderId.ifBlank { "root" },
                                     folderName = currentFolderName.ifBlank { "My Drive" }
                                 )

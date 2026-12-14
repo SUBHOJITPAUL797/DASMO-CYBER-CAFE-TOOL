@@ -113,6 +113,7 @@ dependencies {
   implementation(libs.play.services.mlkit.document.scanner)
   implementation(libs.play.services.mlkit.text.recognition)
   implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta4")
+  implementation(libs.mlkit.face.detection)
   implementation(libs.play.services.auth)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)

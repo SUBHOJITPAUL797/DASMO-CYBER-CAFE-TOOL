@@ -119,9 +119,10 @@ class DriveAutoSyncWorker(
                 if (isPassportDoc && !pendingPassportPrefs.contains(doc.fileName)) {
                     return@filter false
                 }
-                val isCompressedToolDoc = doc.documentType.equals("Compressed PDF", ignoreCase = true) ||
-                    doc.documentType.equals("Compressed Image", ignoreCase = true)
-                if (isCompressedToolDoc && !pendingUploadPrefs.contains(doc.fileName)) {
+                val isExplicitTargetToolDoc = doc.documentType.equals("Compressed PDF", ignoreCase = true) ||
+                    doc.documentType.equals("Compressed Image", ignoreCase = true) ||
+                    doc.documentType.equals("Print Studio", ignoreCase = true)
+                if (isExplicitTargetToolDoc && !pendingUploadPrefs.contains(doc.fileName)) {
                     return@filter false
                 }
                 resolveLocalFileForRetry(doc) != null

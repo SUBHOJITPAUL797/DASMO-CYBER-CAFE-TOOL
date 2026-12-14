@@ -20,6 +20,11 @@ import com.example.data.DocumentEntity
 import com.example.data.ImageProcessor
 import com.example.data.LocalDocumentOcrParser
 import com.example.data.LocalOcrRunner
+import com.example.data.PortalDocumentPreset
+import com.example.data.PortalPresetMutationResult
+import com.example.data.PortalPresetSpec
+import com.example.data.PortalProfile
+import com.example.data.PortalRuleFormat
 import com.example.data.PresetMutationResult
 import com.example.data.PresetMutationStatus
 import com.example.data.SettingsRepository
@@ -232,6 +237,18 @@ class HomeViewModel(
     val customSizePresetsKb: StateFlow<List<Int>> = settingsRepository.customSizePresetsKb
         .stateIn(viewModelScope, SharingStarted.Eagerly, CompressionPresetSpec.DEFAULT_PRESETS_KB)
 
+    val recentTargetSizesKb: StateFlow<List<Int>> = settingsRepository.recentTargetSizesKb
+        .stateIn(viewModelScope, SharingStarted.Eagerly, listOf(500))
+
+    val portalProfiles: StateFlow<List<PortalProfile>> = settingsRepository.portalProfiles
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val activePortalId: StateFlow<String?> = settingsRepository.activePortalId
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val activePortalRuleId: StateFlow<String?> = settingsRepository.activePortalRuleId
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
     val imageFormat = settingsRepository.imageFormat
         .stateIn(viewModelScope, SharingStarted.Lazily, "PDF")
 
@@ -248,6 +265,12 @@ class HomeViewModel(
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val passportDriveFolderName = settingsRepository.passportDriveFolderName
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val printDriveFolderId = settingsRepository.printDriveFolderId
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val printDriveFolderName = settingsRepository.printDriveFolderName
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val ADMIN_SECURITY_KEY = "DASMO_ADMIN_SEC_26042004_SUBHOJIT_CYBER_KEY"
@@ -863,10 +886,11 @@ class HomeViewModel(
             if (isPassportDoc && !pendingPassportPrefs.contains(doc.fileName)) {
                 return@filter false
             }
-            // Compressed PDFs/Images saved locally (when user disabled Drive upload) are NOT in pending_upload_targets
-            val isCompressedToolDoc = doc.documentType.equals("Compressed PDF", ignoreCase = true) ||
-                doc.documentType.equals("Compressed Image", ignoreCase = true)
-            if (isCompressedToolDoc && !pendingUploadPrefs.contains(doc.fileName)) {
+            // Compressed PDFs/Images & Print Studio jobs saved locally (without Drive upload) are NOT in pending_upload_targets
+            val isExplicitTargetToolDoc = doc.documentType.equals("Compressed PDF", ignoreCase = true) ||
+                doc.documentType.equals("Compressed Image", ignoreCase = true) ||
+                doc.documentType.equals("Print Studio", ignoreCase = true)
+            if (isExplicitTargetToolDoc && !pendingUploadPrefs.contains(doc.fileName)) {
                 return@filter false
             }
             resolveLocalFileForRetry(doc) != null
@@ -1401,12 +1425,114 @@ class HomeViewModel(
         }
     }
 
-    fun updateTargetSize(sizeKb: Int) {
+    fun updateTargetSize(sizeKb: Int, clearActivePortalRule: Boolean = true) {
         viewModelScope.launch {
             settingsRepository.setTargetSizeKb(
                 sizeKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
             )
+            if (clearActivePortalRule) {
+                val currentPortal = activePortalId.value
+                if (currentPortal != null && activePortalRuleId.value != null) {
+                    settingsRepository.setActivePortalSelection(currentPortal, null)
+                }
+            }
             _subfolderAtLastSizeChange.value = _targetSubfolder.value
+        }
+    }
+
+    fun selectActivePortal(portalId: String?) {
+        viewModelScope.launch {
+            settingsRepository.setActivePortalSelection(portalId, null)
+        }
+    }
+
+    fun applyPortalDocumentRule(portalId: String, rule: PortalDocumentPreset) {
+        viewModelScope.launch {
+            settingsRepository.setActivePortalSelection(portalId, rule.id)
+            settingsRepository.setTargetSizeKb(rule.targetKb)
+            when (rule.format) {
+                PortalRuleFormat.JPEG -> settingsRepository.setImageFormat("JPEG")
+                PortalRuleFormat.PDF -> settingsRepository.setImageFormat("PDF")
+                PortalRuleFormat.AUTO -> Unit
+            }
+            _subfolderAtLastSizeChange.value = _targetSubfolder.value
+        }
+    }
+
+    fun addPortalProfile(
+        portalName: String,
+        autoSelect: Boolean = true,
+        onResult: ((PortalPresetMutationResult) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = settingsRepository.addPortalProfile(portalName)
+            if (res.status == com.example.data.PortalPresetMutationStatus.SUCCESS && autoSelect && res.affectedPortalId != null) {
+                settingsRepository.setActivePortalSelection(res.affectedPortalId, null)
+            }
+            onResult?.invoke(res)
+        }
+    }
+
+    fun renamePortalProfile(
+        portalId: String,
+        newName: String,
+        onResult: ((PortalPresetMutationResult) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = settingsRepository.renamePortalProfile(portalId, newName)
+            onResult?.invoke(res)
+        }
+    }
+
+    fun removePortalProfile(
+        portalId: String,
+        onResult: ((PortalPresetMutationResult) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = settingsRepository.removePortalProfile(portalId)
+            onResult?.invoke(res)
+        }
+    }
+
+    fun upsertPortalDocumentRule(
+        portalId: String,
+        ruleId: String?,
+        docName: String,
+        targetKb: Int,
+        format: PortalRuleFormat,
+        applyImmediately: Boolean = false,
+        onResult: ((PortalPresetMutationResult) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = settingsRepository.upsertPortalDocumentRule(portalId, ruleId, docName, targetKb, format)
+            if (res.status == com.example.data.PortalPresetMutationStatus.SUCCESS && applyImmediately && res.affectedRuleId != null) {
+                val createdRule = res.profiles.find { it.id == portalId }?.rules?.find { it.id == res.affectedRuleId }
+                if (createdRule != null) {
+                    applyPortalDocumentRule(portalId, createdRule)
+                }
+            }
+            onResult?.invoke(res)
+        }
+    }
+
+    fun removePortalDocumentRule(
+        portalId: String,
+        ruleId: String,
+        onResult: ((PortalPresetMutationResult) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = settingsRepository.removePortalDocumentRule(portalId, ruleId)
+            onResult?.invoke(res)
+        }
+    }
+
+    fun loadStarterEDistrictPortal(onResult: ((PortalPresetMutationResult) -> Unit)? = null) {
+        viewModelScope.launch {
+            val res = settingsRepository.loadStarterEDistrictPortal()
+            if (res.status == com.example.data.PortalPresetMutationStatus.SUCCESS && res.affectedPortalId != null) {
+                settingsRepository.setActivePortalSelection(res.affectedPortalId, null)
+            }
+            onResult?.invoke(res)
         }
     }
 
@@ -1418,9 +1544,12 @@ class HomeViewModel(
         viewModelScope.launch {
             val res = settingsRepository.addCustomSizePreset(sizeKb)
             if (res.status == PresetMutationStatus.SUCCESS && alsoSelectAsTarget) {
-                settingsRepository.setTargetSizeKb(
-                    sizeKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
-                )
+                val safeKb = sizeKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+                settingsRepository.setTargetSizeKb(safeKb)
+                val currentPortal = activePortalId.value
+                if (currentPortal != null && activePortalRuleId.value != null) {
+                    settingsRepository.setActivePortalSelection(currentPortal, null)
+                }
                 _subfolderAtLastSizeChange.value = _targetSubfolder.value
             }
             onResult?.invoke(res)
@@ -1446,9 +1575,12 @@ class HomeViewModel(
         viewModelScope.launch {
             val res = settingsRepository.replaceCustomSizePreset(oldKb, newKb)
             if (res.status == PresetMutationStatus.SUCCESS && alsoSelectIfWasTarget && targetSizeKb.value == oldKb) {
-                settingsRepository.setTargetSizeKb(
-                    newKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
-                )
+                val safeKb = newKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+                settingsRepository.setTargetSizeKb(safeKb)
+                val currentPortal = activePortalId.value
+                if (currentPortal != null && activePortalRuleId.value != null) {
+                    settingsRepository.setActivePortalSelection(currentPortal, null)
+                }
                 _subfolderAtLastSizeChange.value = _targetSubfolder.value
             }
             onResult?.invoke(res)
@@ -1476,6 +1608,18 @@ class HomeViewModel(
     fun resetPassportDriveFolder() {
         viewModelScope.launch {
             settingsRepository.clearPassportDriveFolder()
+        }
+    }
+
+    fun updatePrintDriveFolder(folderId: String, folderName: String) {
+        viewModelScope.launch {
+            settingsRepository.setPrintDriveFolder(folderId, folderName)
+        }
+    }
+
+    fun resetPrintDriveFolder() {
+        viewModelScope.launch {
+            settingsRepository.clearPrintDriveFolder()
         }
     }
 
@@ -2265,6 +2409,7 @@ class HomeViewModel(
         } }
 
         viewModelScope.launch {
+            settingsRepository.recordRecentTargetSize(activeTargetSize)
             postProcessing("Requesting Google authorization...")
             
             val email = settingsRepository.googleEmail.first()
@@ -3108,6 +3253,7 @@ class HomeViewModel(
                 
                 updateQueueStatus(queueId, "Generating PDF...", QueueItemPhase.PROCESSING)
                 try {
+                    settingsRepository.recordRecentTargetSize(targetSizeKb)
                     val result = ImageProcessor.convertToMultiPagePdf(filesToMerge, pdfFile, targetSizeKb, autoEnhance = autoEnhanceEnabled.value)
                     try { tempDir.deleteRecursively() } catch (e: Exception) {}
                     if (result == null || !pdfFile.exists() || pdfFile.length() == 0L) {
@@ -3246,6 +3392,9 @@ class HomeViewModel(
         } }
 
         viewModelScope.launch {
+            val usedKb = (customTargetSizeKb ?: targetSizeKb.value)
+                .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+            settingsRepository.recordRecentTargetSize(usedKb)
             executeBackgroundUpload(
                 context,
                 queueId,
@@ -3788,6 +3937,156 @@ class HomeViewModel(
         }
     }
 
+    fun saveAndUploadPrintPdf(
+        context: Context,
+        sourcePdfFile: File,
+        customJobTitle: String,
+        pageCount: Int,
+        targetFolderId: String?,
+        targetFolderName: String,
+        uploadToDrive: Boolean,
+        onResult: (success: Boolean, message: String, uploadedToCloud: Boolean, savedFile: File?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val cleanTitle = LocalDocumentOcrParser.sanitizeFileNameToken(customJobTitle)
+                .ifEmpty { "PrintJob_${System.currentTimeMillis() % 10000}" }
+            val safePages = pageCount.coerceAtLeast(1)
+            val suffix = java.util.UUID.randomUUID().toString().take(4)
+            val useNameFirst = settingsRepository.nameBeforeType.first()
+            val finalFileName = "${LocalDocumentOcrParser.buildLocalFileNameBase(cleanTitle, "Print_A4", useNameFirst, suffix)}.pdf"
+
+            val queueId = java.util.UUID.randomUUID().toString()
+            val humanDocType = "Print Studio"
+
+            if (uploadToDrive) {
+                _activeQueue.update {
+                    it + QueueItem(
+                        id = queueId,
+                        personName = cleanTitle.replace("_", " "),
+                        documentType = "$humanDocType (${safePages}p)",
+                        status = "Preparing print-ready PDF...",
+                        phase = QueueItemPhase.PROCESSING,
+                        format = UploadFormat.PDF
+                    )
+                }
+            }
+
+            try {
+                val persistentFile = withContext(Dispatchers.IO) {
+                    val dest = File(context.filesDir, finalFileName)
+                    sourcePdfFile.copyTo(dest, overwrite = true)
+                    ImageProcessor.exportToPublicDocuments(context, dest, finalFileName, "application/pdf")
+                    try { sourcePdfFile.delete() } catch (_: Exception) {}
+                    dest
+                }
+
+                var isUploadedToDrive = false
+                val email = googleEmail.value
+                val effectiveFolderId = targetFolderId?.ifBlank { "root" } ?: "root"
+                val effectiveFolderName = targetFolderName.trim().ifEmpty { "My Drive" }
+
+                if (uploadToDrive && !email.isNullOrBlank()) {
+                    postProcessing("Uploading A4 Print PDF ($safePages page${if (safePages == 1) "" else "s"}) to $effectiveFolderName...")
+                    updateQueueStatus(queueId, "Uploading to $effectiveFolderName...", QueueItemPhase.PROCESSING)
+
+                    isUploadedToDrive = try {
+                        val (uploaded, _) = uploadFileWithAuthRetry(
+                            context = context,
+                            email = email,
+                            initialToken = null,
+                            onStatusUpdate = { statusText ->
+                                updateQueueStatus(queueId, statusText, QueueItemPhase.PROCESSING)
+                            }
+                        ) { token ->
+                            GoogleDriveClient.uploadFile(
+                                accessToken = token,
+                                file = persistentFile,
+                                mimeType = "application/pdf",
+                                fileName = finalFileName,
+                                parentId = effectiveFolderId
+                            )
+                        }
+                        uploaded
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (uploadEx: Exception) {
+                        uploadEx.printStackTrace()
+                        false
+                    }
+                }
+
+                val builtDrivePath = if (isUploadedToDrive) "My Drive/$effectiveFolderName" else null
+                if (uploadToDrive && !isUploadedToDrive) {
+                    context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(finalFileName, "$effectiveFolderId|$effectiveFolderName")
+                        .apply()
+                }
+
+                val entity = DocumentEntity(
+                    fileName = finalFileName,
+                    personName = cleanTitle.replace("_", " "),
+                    documentType = humanDocType,
+                    localFilePath = persistentFile.absolutePath,
+                    timestamp = System.currentTimeMillis(),
+                    isUploaded = isUploadedToDrive,
+                    drivePath = builtDrivePath
+                )
+                val insertedId = withContext(Dispatchers.IO) {
+                    database.documentDao().insertDocument(entity)
+                }
+                if (insertedId != -1L) {
+                    incrementUserScannedCount()
+                    if (uploadToDrive) {
+                        updateQueueDocId(queueId, insertedId.toInt())
+                    }
+                }
+
+                updatePublicFolderSize()
+
+                val finalKb = ((persistentFile.length() + 512L) / 1024L).coerceAtLeast(1L)
+                val sizeLabel = if (finalKb >= 1024L) {
+                    String.format(java.util.Locale.US, "%.2f MB", finalKb / 1024.0)
+                } else {
+                    "$finalKb KB"
+                }
+
+                if (uploadToDrive) {
+                    if (isUploadedToDrive) {
+                        updateQueueStatus(queueId, "Uploaded to $effectiveFolderName ($sizeLabel)", QueueItemPhase.COMPLETED)
+                        postStatusMessage("Uploaded $finalFileName ($sizeLabel) to Print Folder ($effectiveFolderName)", StatusBannerTone.SUCCESS)
+                        fetchDriveFiles(context)
+                        onResult(true, "Uploaded $safePages-page A4 PDF ($sizeLabel) to $effectiveFolderName", true, persistentFile)
+                    } else if (email.isNullOrBlank()) {
+                        updateQueueStatus(queueId, "Saved locally (Sign in to Drive)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                        postStatusMessage("Print PDF saved locally ($sizeLabel). Sign in with Google to upload to Print Folder.", StatusBannerTone.WARNING)
+                        onResult(true, "Saved to Documents/Dasmo Scan ($sizeLabel). Sign in with Google to sync.", false, persistentFile)
+                    } else {
+                        updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                        postStatusMessage("Print PDF saved locally ($sizeLabel) — uploading in background.", StatusBannerTone.WARNING)
+                        autoRetryAttemptCount.set(0)
+                        scheduleAutoRetryPendingUploads(reason = "print_pdf_upload_failed", immediate = false)
+                        onResult(true, "Saved locally ($sizeLabel). Drive upload retrying automatically in background.", false, persistentFile)
+                    }
+                } else {
+                    postStatusMessage("Print PDF saved ($sizeLabel) to Documents/Dasmo Scan", StatusBannerTone.SUCCESS)
+                    onResult(true, "Saved $safePages-page A4 PDF ($sizeLabel) to Documents/Dasmo Scan", false, persistentFile)
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                e.printStackTrace()
+                if (uploadToDrive) {
+                    updateQueueStatus(queueId, "Failed: ${e.message}", QueueItemPhase.FAILED)
+                }
+                postStatusMessage("Print PDF save failed: ${e.message}", StatusBannerTone.ERROR)
+                onResult(false, "Failed: ${e.localizedMessage ?: e.message ?: "Unknown error"}", false, null)
+            } finally {
+                clearProcessingIfActive()
+            }
+        }
+    }
+
     private fun cleanupShrinkPdfTempFile() {
         try {
             activeShrinkTempFile?.delete()
@@ -4014,7 +4313,8 @@ class HomeViewModel(
             sourceKind = current.sourceKind
         )
         shrinkPdfJob = viewModelScope.launch(Dispatchers.IO) {
-            val safeTargetKb = targetSizeKb.coerceIn(15, 25_000)
+            val safeTargetKb = targetSizeKb.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+            settingsRepository.recordRecentTargetSize(safeTargetKb)
             val sanitizedBase = customOutputBaseName
                 .trim()
                 .replace(Regex("\\.(pdf|jpe?g|png|webp)$", RegexOption.IGNORE_CASE), "")

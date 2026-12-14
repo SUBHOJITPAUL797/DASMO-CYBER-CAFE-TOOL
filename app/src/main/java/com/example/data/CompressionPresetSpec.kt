@@ -23,10 +23,36 @@ object CompressionPresetSpec {
     const val MIN_PRESET_KB = 10
     const val MAX_PRESET_KB = 25_000
     const val MAX_PRESET_COUNT = 12
+    const val MAX_RECENT_SIZES_COUNT = 5
 
     val DEFAULT_PRESETS_KB: List<Int> = listOf(100, 200, 250, 500, 2000)
 
     fun formatPresetLabel(kb: Int): String = "$kb KB"
+
+    fun parseRecentSizes(rawCsv: String?): List<Int> {
+        if (rawCsv.isNullOrBlank()) return emptyList()
+        return rawCsv
+            .split(',', ';', ' ')
+            .mapNotNull { token -> token.trim().toIntOrNull() }
+            .filter { it in MIN_PRESET_KB..MAX_PRESET_KB }
+            .distinct()
+            .take(MAX_RECENT_SIZES_COUNT)
+    }
+
+    fun serializeRecentSizes(sizes: Iterable<Int>): String =
+        sizes
+            .filter { it in MIN_PRESET_KB..MAX_PRESET_KB }
+            .distinct()
+            .take(MAX_RECENT_SIZES_COUNT)
+            .joinToString(",")
+
+    fun recordRecentSize(current: List<Int>, sizeKb: Int): List<Int> {
+        val safeKb = sizeKb.coerceIn(MIN_PRESET_KB, MAX_PRESET_KB)
+        val cleaned = current
+            .filter { it in MIN_PRESET_KB..MAX_PRESET_KB && it != safeKb }
+            .distinct()
+        return (listOf(safeKb) + cleaned).take(MAX_RECENT_SIZES_COUNT)
+    }
 
     fun normalizePresets(presets: Iterable<Int>): List<Int> {
         val cleaned = presets
@@ -157,7 +183,7 @@ object CompressionPresetSpec {
         val existingKbValues = normalizedCustom.toSet()
         val extraMbPresets = basePresets.filter { preset ->
             preset.unit == PortalSizeUnit.MB &&
-                (preset.value * 1000.0).toInt() !in existingKbValues
+                kotlin.math.round(preset.value * 1000.0).toInt() !in existingKbValues
         }
         return customPortalPresets + extraMbPresets
     }
