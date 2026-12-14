@@ -83,7 +83,7 @@ if ($apksigner) {
     Write-Host "[OK] Verification PASSED: APK is cryptographically signed." -ForegroundColor Green
     
     # Extract SHA-256 digest for logging
-    if ($verifyText -match "Signer #1 certificate SHA-256 digest:\s*([a-fA-F0-9]+)") {
+    if ($verifyText -match "(?:Signer #1|V\d+(?:\.\d+)? Signer):?\s*certificate SHA-256 digest:\s*([a-fA-F0-9:]+)") {
         Write-Host "     Certificate SHA-256: $($matches[1])" -ForegroundColor Gray
     }
 } else {
