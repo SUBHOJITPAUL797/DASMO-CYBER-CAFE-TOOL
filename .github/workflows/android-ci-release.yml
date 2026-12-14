@@ -229,7 +229,7 @@ jobs:
         run: |
           set -euo pipefail
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1 || true)
           if [[ -z "$APKSIGNER" ]]; then
             echo "::error::apksigner not found under $ANDROID_HOME/build-tools"
             exit 1
@@ -239,7 +239,7 @@ jobs:
           VERIFY_OUT=$("$APKSIGNER" verify -v --print-certs "$APK_PATH")
           echo "$VERIFY_OUT"
 
-          ACTUAL_SHA256=$(echo "$VERIFY_OUT" | grep -i "Signer #1 certificate SHA-256 digest:" | awk -F': ' '{print tolower($2)}' | tr -d '[:space:]')
+          ACTUAL_SHA256=$(echo "$VERIFY_OUT" | grep -i "certificate SHA-256 digest:" | grep -vi "SourceStamp" | head -n 1 | sed -E 's/.*digest:[[:space:]]*//' | tr -d ':' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)
           EXPECTED_NORM=$(echo "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
           if [[ -z "$ACTUAL_SHA256" || "$ACTUAL_SHA256" != "$EXPECTED_NORM" ]]; then
             echo "::error::Certificate SHA-256 mismatch! Expected=$EXPECTED_NORM Actual=$ACTUAL_SHA256"
@@ -249,7 +249,8 @@ jobs:
 
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1 || true)
           if [[ -n "$AAPT2" ]]; then
-            BADGING=$("$AAPT2" dump badging "$APK_PATH" | head -n 1)
+            BADGING_FULL=$("$AAPT2" dump badging "$APK_PATH")
+            BADGING=$(printf '%s\n' "$BADGING_FULL" | head -n 1)
             echo "APK Badging: $BADGING"
             if [[ "$BADGING" != *"versionCode='$VERSION_CODE'"* || "$BADGING" != *"versionName='$VERSION_NAME'"* ]]; then
               echo "::error::APK manifest version mismatch! Expected versionCode=$VERSION_CODE versionName=$VERSION_NAME"
