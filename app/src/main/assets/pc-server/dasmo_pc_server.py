@@ -276,7 +276,8 @@ class ServerState:
         self.on_state_change = on_state_change
 
         self.root_dir: Path = root_dir.resolve()
-        self.root_dir.mkdir(parents=True, exist_ok=True)
+        if not self.root_dir.is_dir():
+            self.root_dir.mkdir(parents=True, exist_ok=True)
         self.paired_devices: Dict[str, Dict[str, Any]] = {}
         self.seen_nonces: Dict[str, float] = {}
         self.failed_pairs_by_ip: Dict[str, List[float]] = {}
@@ -350,7 +351,8 @@ class ServerState:
 
     def set_root_dir(self, new_dir: Path) -> None:
         resolved = new_dir.expanduser().resolve()
-        resolved.mkdir(parents=True, exist_ok=True)
+        if not resolved.is_dir():
+            resolved.mkdir(parents=True, exist_ok=True)
         with self.lock:
             self.root_dir = resolved
             self._save_persisted_state()
@@ -523,9 +525,17 @@ class ServerState:
 
         return device_id, None
 
+    @staticmethod
+    def _is_within_root(root_real: str, target_real: str) -> bool:
+        root_norm = os.path.normcase(root_real)
+        target_norm = os.path.normcase(target_real)
+        root_prefix = root_norm if root_norm.endswith(os.sep) else (root_norm + os.sep)
+        return target_norm == root_norm or target_norm.startswith(root_prefix)
+
     def resolve_jailed_path(self, relative_id: Optional[str]) -> Optional[Path]:
         """
         Resolve a sanitized relative path strictly inside self.root_dir.
+        Handles both regular folders (D:\\DASMO_SCANS) and Windows drive roots (E:\\).
         Prevents path traversal and symlink escapes.
         """
         sanitized = sanitize_relative_path(relative_id)
@@ -547,7 +557,7 @@ class ServerState:
                 return None
 
         target_real = os.path.realpath(candidate)
-        if target_real != root_real and not target_real.startswith(root_real + os.sep):
+        if not self._is_within_root(root_real, target_real):
             return None
         return Path(target_real)
 
@@ -555,9 +565,9 @@ class ServerState:
         with self.lock:
             root_real = os.path.realpath(str(self.root_dir))
         target_real = os.path.realpath(str(full_path))
-        if target_real == root_real:
+        if os.path.normcase(target_real) == os.path.normcase(root_real):
             return ROOT_FOLDER_ID
-        if not target_real.startswith(root_real + os.sep):
+        if not self._is_within_root(root_real, target_real):
             return None
         rel = os.path.relpath(target_real, root_real).replace("\\", "/")
         return sanitize_relative_path(rel)
@@ -642,16 +652,27 @@ class DasmoRequestHandler(BaseHTTPRequestHandler):
             if target_dir is None or not target_dir.is_dir():
                 self._send_json(404, {"error": "Folder not found on PC."})
                 return
+            hidden_system_names = {
+                "$recycle.bin",
+                "system volume information",
+                "msocache",
+                "recovery",
+                "config.msi",
+            }
             folders: List[Dict[str, str]] = []
             try:
                 for entry in sorted(target_dir.iterdir(), key=lambda p: p.name.lower()):
-                    if entry.is_symlink() or not entry.is_dir():
+                    try:
+                        if entry.is_symlink() or not entry.is_dir():
+                            continue
+                        lower_name = entry.name.lower()
+                        if entry.name.startswith(".") or entry.name.startswith("$") or lower_name in hidden_system_names:
+                            continue
+                        rel_id = self.state.to_relative_id(entry)
+                        if rel_id and rel_id != ROOT_FOLDER_ID:
+                            folders.append({"id": rel_id, "name": entry.name})
+                    except OSError:
                         continue
-                    if entry.name.startswith("."):
-                        continue
-                    rel_id = self.state.to_relative_id(entry)
-                    if rel_id and rel_id != ROOT_FOLDER_ID:
-                        folders.append({"id": rel_id, "name": entry.name})
             except PermissionError:
                 self._send_json(403, {"error": "PC OS denied read permission on this folder."})
                 return
@@ -668,11 +689,11 @@ class DasmoRequestHandler(BaseHTTPRequestHandler):
             try:
                 entries = []
                 for entry in target_dir.iterdir():
-                    if entry.is_symlink() or not entry.is_file():
-                        continue
-                    if entry.name.startswith(".") or entry.name.endswith(".dasmo_tmp"):
-                        continue
                     try:
+                        if entry.is_symlink() or not entry.is_file():
+                            continue
+                        if entry.name.startswith(".") or entry.name.startswith("$") or entry.name.endswith(".dasmo_tmp"):
+                            continue
                         st = entry.stat()
                     except OSError:
                         continue
@@ -834,7 +855,8 @@ class DasmoRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Unsafe target folder."})
                 return
             try:
-                parent_dir.mkdir(parents=True, exist_ok=True)
+                if not parent_dir.is_dir():
+                    parent_dir.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 self._send_json(500, {"error": f"Could not prepare folder: {exc}"})
                 return

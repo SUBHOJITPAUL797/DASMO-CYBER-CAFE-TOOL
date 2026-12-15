@@ -873,17 +873,24 @@ fun MainScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier.clickable { activeTab = AppScreenTab.SYNC }
                                 ) {
+                                    val isPcTopMode = storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC
+                                    val isTopReady = if (isPcTopMode) isLocalPcReady else (googleEmail != null)
                                     Box(
                                         modifier = Modifier
                                             .size(8.dp)
                                             .clip(CircleShape)
-                                            .background(if (googleEmail != null) Color(0xFF00E676) else Color(0xFFFFB300))
+                                            .background(if (isTopReady) Color(0xFF00E676) else Color(0xFFFFB300))
                                     )
                                     Text(
-                                        text = if (googleEmail != null) "DRIVE SYNC ON" else "LOCAL MODE • TAP TO LINK",
+                                        text = when {
+                                            isPcTopMode && isLocalPcReady -> "PC LAN SYNC ON"
+                                            isPcTopMode -> "PAIR PC • TAP TO LINK"
+                                            googleEmail != null -> "DRIVE SYNC ON"
+                                            else -> "LOCAL MODE • TAP TO LINK"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.ExtraBold,
-                                        color = if (googleEmail != null) Color(0xFF00E676) else MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (isTopReady) Color(0xFF00E676) else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
