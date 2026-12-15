@@ -3655,14 +3655,30 @@ class HomeViewModel(
                     var uploadParentId: String
                     var resolvedCustomFolderName: String? = null
                     if (isPassportDocument) {
-                        val rawCustom = parsedPendingParts?.getOrNull(0)?.removePrefix("PC:")?.takeIf { it.isNotBlank() }
-                        val safeCustom = rawCustom?.let { LocalPcServerSpec.sanitizeRelativePath(it) }
-                        val customId = safeCustom
-                            ?: settingsRepository.pcPassportFolderId.first()?.takeIf { it.isNotBlank() }
+                        val rawFirst = parsedPendingParts?.getOrNull(0)?.trim().orEmpty()
                         val customName = parsedPendingParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
                             ?: settingsRepository.pcPassportFolderName.first()?.takeIf { it.isNotBlank() }
-                        uploadParentId = customId ?: pcDefaultFolderId
-                        resolvedCustomFolderName = customName ?: pcDefaultFolderName
+                        if (rawFirst.startsWith("PC_SUBFOLDER:")) {
+                            val subSpec = rawFirst.removePrefix("PC_SUBFOLDER:")
+                            val baseParentId = LocalPcServerSpec.sanitizeRelativePath(
+                                subSpec.substringBefore(":", pcDefaultFolderId)
+                            ) ?: pcDefaultFolderId
+                            val pendingSubName = subSpec.substringAfter(":", "").trim()
+                            uploadParentId = if (pendingSubName.isNotEmpty()) {
+                                updateQueueStatus(queueId, "Locating PC folder: $pendingSubName...", QueueItemPhase.PROCESSING)
+                                getCachedOrFetchPcSubFolder(pcConfig, pcCreds, pendingSubName, baseParentId)
+                            } else {
+                                baseParentId
+                            }
+                            resolvedCustomFolderName = customName ?: pcDefaultFolderName
+                        } else {
+                            val rawCustom = rawFirst.removePrefix("PC:").takeIf { it.isNotBlank() && !it.startsWith("SUBFOLDER:") }
+                            val safeCustom = rawCustom?.let { LocalPcServerSpec.sanitizeRelativePath(it) }
+                            val customId = safeCustom
+                                ?: settingsRepository.pcPassportFolderId.first()?.takeIf { it.isNotBlank() }
+                            uploadParentId = customId ?: pcDefaultFolderId
+                            resolvedCustomFolderName = customName ?: pcDefaultFolderName
+                        }
                     } else if (!parsedPendingParts.isNullOrEmpty() && parsedPendingParts[0].startsWith("PC_SUBFOLDER:")) {
                         val subSpec = parsedPendingParts[0].removePrefix("PC_SUBFOLDER:")
                         val baseParentId = LocalPcServerSpec.sanitizeRelativePath(
@@ -3820,12 +3836,26 @@ class HomeViewModel(
                 var uploadParentId: String
                 var resolvedCustomFolderName: String? = null
                 if (isPassportDocument) {
-                    val customId = parsedPendingParts?.getOrNull(0)?.takeIf { it.isNotBlank() && !it.startsWith("PC:") }
-                        ?: settingsRepository.passportDriveFolderId.first()?.takeIf { it.isNotBlank() }
+                    val rawFirst = parsedPendingParts?.getOrNull(0)?.trim().orEmpty()
                     val customName = parsedPendingParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
                         ?: settingsRepository.passportDriveFolderName.first()?.takeIf { it.isNotBlank() }
-                    uploadParentId = customId ?: folderId
-                    resolvedCustomFolderName = customName ?: (settingsRepository.driveFolderName.first() ?: "Root")
+                    if (rawFirst.startsWith("SUBFOLDER:")) {
+                        val subSpec = rawFirst.removePrefix("SUBFOLDER:")
+                        val baseParentId = subSpec.substringBefore(":", folderId).ifBlank { folderId }
+                        val pendingSubName = subSpec.substringAfter(":", "").trim()
+                        uploadParentId = if (pendingSubName.isNotEmpty()) {
+                            updateQueueStatus(queueId, "Locating folder: $pendingSubName...", QueueItemPhase.PROCESSING)
+                            getCachedOrFetchSubFolder(obtainedToken!!, pendingSubName, baseParentId)
+                        } else {
+                            baseParentId
+                        }
+                        resolvedCustomFolderName = customName ?: (settingsRepository.driveFolderName.first() ?: "Root")
+                    } else {
+                        val customId = rawFirst.takeIf { it.isNotBlank() && !it.startsWith("PC") }
+                            ?: settingsRepository.passportDriveFolderId.first()?.takeIf { it.isNotBlank() }
+                        uploadParentId = customId ?: folderId
+                        resolvedCustomFolderName = customName ?: (settingsRepository.driveFolderName.first() ?: "Root")
+                    }
                 } else if (!parsedPendingParts.isNullOrEmpty() && parsedPendingParts[0].startsWith("SUBFOLDER:")) {
                     val subSpec = parsedPendingParts[0].removePrefix("SUBFOLDER:")
                     val baseParentId = subSpec.substringBefore(":", folderId).ifBlank { folderId }
@@ -4774,10 +4804,13 @@ class HomeViewModel(
         targetFolderName: String,
         uploadToDrive: Boolean,
         sheetPhotoCount: Int = 8,
+        targetSubfolderName: String = "",
         onResult: (Boolean, String, Boolean) -> Unit
     ) {
         viewModelScope.launch {
-            val cleanClient = LocalDocumentOcrParser.sanitizeFileNameToken(customClientName)
+            val cleanSubfolder = targetSubfolderName.trim()
+            val resolvedNameSeed = customClientName.trim().ifEmpty { cleanSubfolder }
+            val cleanClient = LocalDocumentOcrParser.sanitizeFileNameToken(resolvedNameSeed)
                 .ifEmpty { "Client_${System.currentTimeMillis() % 10000}" }
             val safeSheetCount = sheetPhotoCount.coerceIn(1, 16)
             val docTypeLabel = if (isPrintSheet) "Passport_${safeSheetCount}Sheet" else "Passport_Photo"
@@ -4822,15 +4855,26 @@ class HomeViewModel(
                 } else {
                     !email.isNullOrBlank()
                 }
-                val effectiveFolderId = targetFolderId?.ifBlank { "root" } ?: "root"
-                val effectiveFolderName = targetFolderName.trim().ifEmpty {
+                val baseFolderId = targetFolderId?.ifBlank { "root" } ?: "root"
+                val baseFolderName = targetFolderName.trim().ifEmpty {
                     if (activeMode == StorageBackendMode.LOCAL_PC) pcConfig.rootLabel else "My Drive"
+                }
+                val displayFolderLabel = if (cleanSubfolder.isNotEmpty()) {
+                    "$baseFolderName/$cleanSubfolder"
+                } else {
+                    baseFolderName
                 }
 
                 if (uploadToDrive && activeMode == StorageBackendMode.LOCAL_PC && pcConfig.isConfiguredAndPaired && pcCreds != null) {
-                    postProcessing("Sending $humanDocType to PC ($effectiveFolderName)...")
-                    updateQueueStatus(queueId, "Sending to PC ($effectiveFolderName)...", QueueItemPhase.PROCESSING)
+                    postProcessing("Sending $humanDocType to PC ($displayFolderLabel)...")
+                    updateQueueStatus(queueId, "Sending to PC ($displayFolderLabel)...", QueueItemPhase.PROCESSING)
                     isUploadedToDrive = try {
+                        val effectiveParentId = if (cleanSubfolder.isNotEmpty()) {
+                            updateQueueStatus(queueId, "Locating PC folder: $cleanSubfolder...", QueueItemPhase.PROCESSING)
+                            getCachedOrFetchPcSubFolder(pcConfig, pcCreds, cleanSubfolder, baseFolderId)
+                        } else {
+                            baseFolderId
+                        }
                         retryIO(times = 2) {
                             LocalPcDriveClient.uploadFile(
                                 config = pcConfig,
@@ -4838,7 +4882,7 @@ class HomeViewModel(
                                 file = persistentFile,
                                 mimeType = "image/jpeg",
                                 fileName = finalFileName,
-                                parentId = effectiveFolderId
+                                parentId = effectiveParentId
                             )
                         }
                     } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -4848,8 +4892,8 @@ class HomeViewModel(
                         false
                     }
                 } else if (uploadToDrive && activeMode == StorageBackendMode.GOOGLE_DRIVE && !email.isNullOrBlank()) {
-                    postProcessing("Uploading $humanDocType to Drive ($effectiveFolderName)...")
-                    updateQueueStatus(queueId, "Uploading to $effectiveFolderName...", QueueItemPhase.PROCESSING)
+                    postProcessing("Uploading $humanDocType to Drive ($displayFolderLabel)...")
+                    updateQueueStatus(queueId, "Uploading to $displayFolderLabel...", QueueItemPhase.PROCESSING)
 
                     isUploadedToDrive = try {
                         val (uploaded, _) = uploadFileWithAuthRetry(
@@ -4860,12 +4904,18 @@ class HomeViewModel(
                                 updateQueueStatus(queueId, statusText, QueueItemPhase.PROCESSING)
                             }
                         ) { token ->
+                            val effectiveParentId = if (cleanSubfolder.isNotEmpty()) {
+                                updateQueueStatus(queueId, "Locating folder: $cleanSubfolder...", QueueItemPhase.PROCESSING)
+                                getCachedOrFetchSubFolder(token, cleanSubfolder, baseFolderId)
+                            } else {
+                                baseFolderId
+                            }
                             GoogleDriveClient.uploadFile(
                                 accessToken = token,
                                 file = persistentFile,
                                 mimeType = "image/jpeg",
                                 fileName = finalFileName,
-                                parentId = effectiveFolderId
+                                parentId = effectiveParentId
                             )
                         }
                         uploaded
@@ -4881,14 +4931,20 @@ class HomeViewModel(
                     LocalPcServerSpec.buildDisplayPath(
                         mode = activeMode,
                         pcServerName = pcConfig.displayName,
-                        folderName = effectiveFolderName
+                        folderName = baseFolderName,
+                        subFolderName = cleanSubfolder
                     )
                 } else null
                 if (uploadToDrive && !isUploadedToDrive) {
-                    val encodedTarget = if (activeMode == StorageBackendMode.LOCAL_PC) {
-                        "PC:$effectiveFolderId|$effectiveFolderName"
-                    } else {
-                        "$effectiveFolderId|$effectiveFolderName"
+                    val encodedTarget = when {
+                        activeMode == StorageBackendMode.LOCAL_PC && cleanSubfolder.isNotEmpty() ->
+                            "PC_SUBFOLDER:$baseFolderId:$cleanSubfolder|$displayFolderLabel"
+                        activeMode == StorageBackendMode.LOCAL_PC ->
+                            "PC:$baseFolderId|$baseFolderName"
+                        cleanSubfolder.isNotEmpty() ->
+                            "SUBFOLDER:$baseFolderId:$cleanSubfolder|$displayFolderLabel"
+                        else ->
+                            "$baseFolderId|$baseFolderName"
                     }
                     context.getSharedPreferences("passport_pending_targets", Context.MODE_PRIVATE)
                         .edit()
@@ -4921,10 +4977,10 @@ class HomeViewModel(
 
                 if (uploadToDrive) {
                     if (isUploadedToDrive) {
-                        updateQueueStatus(queueId, "Saved to $effectiveFolderName (${finalKb} KB)", QueueItemPhase.COMPLETED)
-                        postStatusMessage("Uploaded $finalFileName (${finalKb} KB) to $destBrand ($effectiveFolderName)", StatusBannerTone.SUCCESS)
+                        updateQueueStatus(queueId, "Saved to $displayFolderLabel (${finalKb} KB)", QueueItemPhase.COMPLETED)
+                        postStatusMessage("Uploaded $finalFileName (${finalKb} KB) to $destBrand ($displayFolderLabel)", StatusBannerTone.SUCCESS)
                         fetchDriveFiles(context)
-                        onResult(true, "Uploaded to $destBrand ($effectiveFolderName) • ${finalKb} KB ($finalFileName)", true)
+                        onResult(true, "Uploaded to $destBrand ($displayFolderLabel) • ${finalKb} KB ($finalFileName)", true)
                     } else if (!isTargetReady) {
                         val needMsg = if (activeMode == StorageBackendMode.LOCAL_PC) "Pair PC Server" else "Sign in to Drive"
                         updateQueueStatus(queueId, "Saved locally ($needMsg)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)

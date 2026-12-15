@@ -293,6 +293,10 @@ fun PassportPhotoScreen(
     onBack: () -> Unit,
     googleEmail: String? = null,
     driveTarget: PassportDriveTarget = PassportDriveTarget(null, "My Drive"),
+    homeSubfolderName: String = "",
+    isPcMode: Boolean = false,
+    isDestinationConnected: Boolean = !googleEmail.isNullOrBlank(),
+    destinationConnectionLabel: String? = googleEmail,
     isCustomDriveFolder: Boolean = false,
     onResetDriveFolderToDefault: () -> Unit = {},
     passportTargetSizeKb: Int = 0,
@@ -359,6 +363,16 @@ fun PassportPhotoScreen(
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    val cleanHomeSubfolder = if (!isCustomDriveFolder) homeSubfolderName.trim() else ""
+    val baseTargetFolderLabel = driveTarget.folderName.ifBlank {
+        if (isPcMode) "PC Root" else "My Drive"
+    }
+    val displayDestinationPath = if (cleanHomeSubfolder.isNotEmpty()) {
+        "$baseTargetFolderLabel / $cleanHomeSubfolder"
+    } else {
+        baseTargetFolderLabel
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -519,8 +533,8 @@ fun PassportPhotoScreen(
         val bmpToUse = cutoutForegroundBitmap ?: originalBitmap ?: return
         scope.launch {
             studioOperation = when {
-                uploadToDrive && isPrintSheet -> PassportStudioOperation.UploadingDriveSheet(driveTarget.folderName)
-                uploadToDrive && !isPrintSheet -> PassportStudioOperation.UploadingDriveSingle(driveTarget.folderName)
+                uploadToDrive && isPrintSheet -> PassportStudioOperation.UploadingDriveSheet(displayDestinationPath)
+                uploadToDrive && !isPrintSheet -> PassportStudioOperation.UploadingDriveSingle(displayDestinationPath)
                 isPrintSheet -> PassportStudioOperation.SavingLocalSheet
                 else -> PassportStudioOperation.SavingLocalSingle
             }
@@ -568,7 +582,7 @@ fun PassportPhotoScreen(
 
             onSaveAndUploadPassport(
                 generatedFile,
-                clientNameInput,
+                clientNameInput.trim().ifEmpty { cleanHomeSubfolder },
                 isPrintSheet,
                 if (isPrintSheet) sheetCopyCount.count else 1,
                 uploadToDrive
@@ -679,7 +693,7 @@ fun PassportPhotoScreen(
             targetSizeKb = passportTargetSizeKb,
             lightingConfig = lightingConfig,
             stampState = stampState,
-            driveFolderName = driveTarget.folderName,
+            driveFolderName = displayDestinationPath,
             onSaveLocal = {
                 modalState = PassportModalState.None
                 triggerExport(isPrintSheet = false, uploadToDrive = false)
@@ -705,7 +719,7 @@ fun PassportPhotoScreen(
             stampState = stampState,
             copyCount = sheetPreviewModal.copyCount,
             cutMarksState = sheetPreviewModal.cutMarksState,
-            driveFolderName = driveTarget.folderName,
+            driveFolderName = displayDestinationPath,
             onChangeCopyCount = { newCount ->
                 sheetCopyCount = newCount
                 modalState = sheetPreviewModal.copy(copyCount = newCount)
@@ -1496,11 +1510,20 @@ fun PassportPhotoScreen(
                                     )
                                 }
                                 Column {
-                                    Text("Cloud Sync & Destination", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.ExtraBold)
                                     Text(
-                                        text = if (!googleEmail.isNullOrBlank()) "Connected: $googleEmail" else "Sign in on Home/Settings to enable Drive upload",
+                                        text = if (isPcMode) "PC Local Sync & Destination" else "Cloud Sync & Destination",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                    Text(
+                                        text = when {
+                                            isDestinationConnected && !destinationConnectionLabel.isNullOrBlank() ->
+                                                "Connected: $destinationConnectionLabel"
+                                            isPcMode -> "Pair PC Local Server in Sync tab to upload"
+                                            else -> "Sign in on Home/Settings to enable Drive upload"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (!googleEmail.isNullOrBlank()) Color(0xFF00E676) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (isDestinationConnected) Color(0xFF00E676) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -1527,7 +1550,15 @@ fun PassportPhotoScreen(
                             value = clientNameInput,
                             onValueChange = { clientNameInput = it },
                             label = { Text("Customer / File Name (Optional)") },
-                            placeholder = { Text("e.g. Subhojit Paul") },
+                            placeholder = {
+                                Text(
+                                    if (cleanHomeSubfolder.isNotEmpty()) {
+                                        "Default: $cleanHomeSubfolder (from Home)"
+                                    } else {
+                                        "e.g. Subhojit Paul"
+                                    }
+                                )
+                            },
                             singleLine = true,
                             leadingIcon = {
                                 Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1576,18 +1607,32 @@ fun PassportPhotoScreen(
                                     )
                                     Column {
                                         Text(
-                                            text = "Target Google Drive Folder (Persisted)",
+                                            text = if (isPcMode) {
+                                                "Target PC Folder (Persisted)"
+                                            } else {
+                                                "Target Google Drive Folder (Persisted)"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                         Text(
-                                            text = driveTarget.folderName.ifBlank { "My Drive" },
+                                            text = displayDestinationPath,
                                             style = MaterialTheme.typography.bodyMedium,
                                             fontWeight = FontWeight.ExtraBold,
                                             color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        if (cleanHomeSubfolder.isNotEmpty()) {
+                                            Text(
+                                                text = "Customer Subfolder: $cleanHomeSubfolder (from Home)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
 

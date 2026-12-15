@@ -295,6 +295,8 @@ private val PrintImportTargetSaver: Saver<PrintImportTarget, String> = Saver(
 fun PrintStudioScreen(
     onBack: () -> Unit,
     googleEmail: String? = null,
+    isPcMode: Boolean = false,
+    isDestinationConnected: Boolean = !googleEmail.isNullOrBlank(),
     driveTarget: PrintDriveTarget = PrintDriveTarget(null, "My Drive"),
     isCustomDriveFolder: Boolean = false,
     onResetDriveFolderToDefault: () -> Unit = {},
@@ -1055,7 +1057,7 @@ fun PrintStudioScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "PC Print Drive Folder",
+                            text = if (isPcMode) "PC Local Print Folder" else "PC Print Drive Folder",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1066,9 +1068,13 @@ fun PrintStudioScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (googleEmail.isNullOrBlank()) {
+                        if (!isDestinationConnected) {
                             Text(
-                                text = "Sign in on Home to upload directly to PC Drive",
+                                text = if (isPcMode) {
+                                    "Pair PC Server in Sync tab to send directly"
+                                } else {
+                                    "Sign in on Home to upload directly to PC Drive"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error
                             )
@@ -1649,8 +1655,8 @@ fun PrintStudioScreen(
                             Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (googleEmail.isNullOrBlank()) {
-                                    "Save (Sign in to Sync)"
+                                text = if (!isDestinationConnected) {
+                                    if (isPcMode) "Save (Pair PC to Sync)" else "Save (Sign in to Sync)"
                                 } else {
                                     "Save & Upload (${driveTarget.folderName.take(12)})"
                                 },

@@ -491,8 +491,8 @@ fun MainScreen(
         }
     }
 
-    LaunchedEffect(activeTab, googleEmail) {
-        if (activeTab == AppScreenTab.FILES && googleEmail != null) {
+    LaunchedEffect(activeTab, googleEmail, storageBackendMode, isLocalPcReady) {
+        if (activeTab == AppScreenTab.FILES && isActiveDestinationReady) {
             viewModel.fetchDriveFiles(context)
         }
         viewModel.updatePublicFolderSize()
@@ -1469,10 +1469,20 @@ fun MainScreen(
                         }
 
                         if (showShrinkPdfDialog) {
-                            val activeShrinkDriveLabel = remember(driveFolderName, targetSubfolder) {
-                                val base = driveFolderName?.ifBlank { "My Drive" } ?: "My Drive"
+                            val activeShrinkDriveLabel = remember(driveFolderName, targetSubfolder, storageBackendMode, localPcConfig) {
+                                val defaultLabel = if (storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC) {
+                                    localPcConfig.rootLabel
+                                } else {
+                                    "My Drive"
+                                }
+                                val base = driveFolderName?.ifBlank { defaultLabel } ?: defaultLabel
                                 val sub = targetSubfolder.trim()
-                                if (sub.isNotEmpty()) "$base/$sub" else base
+                                val combined = if (sub.isNotEmpty()) "$base/$sub" else base
+                                if (storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC) {
+                                    "PC: $combined"
+                                } else {
+                                    combined
+                                }
                             }
                             ShrinkPdfDialog(
                                 state = shrinkPdfUiState,
@@ -1480,7 +1490,7 @@ fun MainScreen(
                                 customPresetsKb = customSizePresetsKb,
                                 recentTargetSizesKb = recentTargetSizesKb,
                                 defaultAutoEnhance = autoEnhanceEnabled,
-                                isGoogleSignedIn = !googleEmail.isNullOrBlank(),
+                                isGoogleSignedIn = isActiveDestinationReady,
                                 activeDriveFolderLabel = activeShrinkDriveLabel,
                                 onSaveCustomPreset = { kb ->
                                     viewModel.addCustomSizePreset(kb)
@@ -2490,11 +2500,18 @@ fun MainScreen(
                     }
                 }
                 AppScreenTab.PASSPORT -> {
+                    val isPcDest = storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC
+                    val isCustomPassport = passportDriveSelection is PassportDriveSelection.CustomFolder
+                    val activePassportSubfolder = if (!isCustomPassport) targetSubfolder.trim() else ""
                     com.example.ui.PassportPhotoScreen(
                         onBack = { activeTab = AppScreenTab.DASHBOARD },
                         googleEmail = googleEmail,
                         driveTarget = passportDriveTarget,
-                        isCustomDriveFolder = passportDriveSelection is PassportDriveSelection.CustomFolder,
+                        homeSubfolderName = activePassportSubfolder,
+                        isPcMode = isPcDest,
+                        isDestinationConnected = isActiveDestinationReady,
+                        destinationConnectionLabel = if (isPcDest) "PC (${localPcConfig.displayName})" else googleEmail,
+                        isCustomDriveFolder = isCustomPassport,
                         onResetDriveFolderToDefault = {
                             viewModel.resetPassportDriveFolder()
                         },
@@ -2516,15 +2533,19 @@ fun MainScreen(
                                 targetFolderName = passportDriveTarget.folderName,
                                 uploadToDrive = uploadToDrive,
                                 sheetPhotoCount = copyCount,
+                                targetSubfolderName = activePassportSubfolder,
                                 onResult = onResult
                             )
                         }
                     )
                 }
                 AppScreenTab.PRINT_STUDIO -> {
+                    val isPcDest = storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC
                     com.example.ui.PrintStudioScreen(
                         onBack = { activeTab = AppScreenTab.DASHBOARD },
                         googleEmail = googleEmail,
+                        isPcMode = isPcDest,
+                        isDestinationConnected = isActiveDestinationReady,
                         driveTarget = printDriveTarget,
                         isCustomDriveFolder = printDriveSelection is PrintDriveSelection.CustomFolder,
                         onResetDriveFolderToDefault = {
@@ -2566,7 +2587,8 @@ fun MainScreen(
                     )
                 }
                 AppScreenTab.FILES -> {
-                    if (googleEmail == null) {
+                    if (!isActiveDestinationReady) {
+                        val isPcFilesMode = storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
                             modifier = Modifier
@@ -2583,14 +2605,18 @@ fun MainScreen(
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = "Google Drive Unlinked",
+                                    text = if (isPcFilesMode) "PC Local Server Not Paired" else "Google Drive Unlinked",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "Please go to the SYNC tab and link your Google Account first to view live captures from Google Drive sections.",
+                                    text = if (isPcFilesMode) {
+                                        "Please go to the SYNC tab and pair your Local PC Server first to browse and open files from your PC."
+                                    } else {
+                                        "Please go to the SYNC tab and link your Google Account first to view live captures from Google Drive sections."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     textAlign = androidx.compose.ui.text.style.TextAlign.Center

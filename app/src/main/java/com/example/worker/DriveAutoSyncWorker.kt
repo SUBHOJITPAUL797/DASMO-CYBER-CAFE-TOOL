@@ -171,12 +171,27 @@ class DriveAutoSyncWorker(
                         val builtPcPath: String
 
                         if (isPassportDoc) {
-                            val rawCustom = parsedParts?.getOrNull(0)?.removePrefix("PC:")?.takeIf { it.isNotBlank() }
-                            val customId = rawCustom?.let { LocalPcServerSpec.sanitizeRelativePath(it) }
-                                ?: pcPassportFolderId?.takeIf { it.isNotBlank() }
+                            val rawFirst = parsedParts?.getOrNull(0)?.trim().orEmpty()
                             val customName = parsedParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
                                 ?: pcPassportFolderName?.takeIf { it.isNotBlank() }
-                            uploadParentId = customId ?: pcDefaultFolderId
+                            if (rawFirst.startsWith("PC_SUBFOLDER:")) {
+                                val subSpec = rawFirst.removePrefix("PC_SUBFOLDER:")
+                                val baseParentId = LocalPcServerSpec.sanitizeRelativePath(
+                                    subSpec.substringBefore(":", pcDefaultFolderId)
+                                ) ?: pcDefaultFolderId
+                                val pendingSubName = subSpec.substringAfter(":", "").trim()
+                                uploadParentId = if (pendingSubName.isNotEmpty()) {
+                                    LocalPcDriveClient.getOrCreateFolder(pcConfig, pcCreds, pendingSubName, baseParentId)
+                                        ?: baseParentId
+                                } else {
+                                    baseParentId
+                                }
+                            } else {
+                                val rawCustom = rawFirst.removePrefix("PC:").takeIf { it.isNotBlank() && !it.startsWith("SUBFOLDER:") }
+                                val customId = rawCustom?.let { LocalPcServerSpec.sanitizeRelativePath(it) }
+                                    ?: pcPassportFolderId?.takeIf { it.isNotBlank() }
+                                uploadParentId = customId ?: pcDefaultFolderId
+                            }
                             builtPcPath = LocalPcServerSpec.buildDisplayPath(
                                 mode = StorageBackendMode.LOCAL_PC,
                                 pcServerName = pcConfig.displayName,
@@ -321,11 +336,33 @@ class DriveAutoSyncWorker(
                     val builtDrivePath: String
 
                     if (isPassportDoc) {
-                        val customId = parsedParts?.getOrNull(0)?.takeIf { it.isNotBlank() && !it.startsWith("PC:") }
-                            ?: passportDefaultFolderId?.takeIf { it.isNotBlank() }
+                        val rawFirst = parsedParts?.getOrNull(0)?.trim().orEmpty()
                         val customName = parsedParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
                             ?: passportDefaultFolderName?.takeIf { it.isNotBlank() }
-                        uploadParentId = customId ?: defaultFolderId
+                        if (rawFirst.startsWith("SUBFOLDER:")) {
+                            val subSpec = rawFirst.removePrefix("SUBFOLDER:")
+                            val baseParentId = subSpec.substringBefore(":", defaultFolderId).ifBlank { defaultFolderId }
+                            val pendingSubName = subSpec.substringAfter(":", "").trim()
+                            uploadParentId = if (pendingSubName.isNotEmpty()) {
+                                withSingleAuthRefresh(
+                                    email = email,
+                                    initialToken = accessToken,
+                                    onTokenRefreshed = { accessToken = it }
+                                ) { token ->
+                                    GoogleDriveClient.getOrCreateFolder(
+                                        accessToken = token,
+                                        name = pendingSubName,
+                                        parentId = baseParentId
+                                    )
+                                } ?: baseParentId
+                            } else {
+                                baseParentId
+                            }
+                        } else {
+                            val customId = rawFirst.takeIf { it.isNotBlank() && !it.startsWith("PC") }
+                                ?: passportDefaultFolderId?.takeIf { it.isNotBlank() }
+                            uploadParentId = customId ?: defaultFolderId
+                        }
                         builtDrivePath = "My Drive/${customName ?: defaultFolderName}"
                     } else if (!parsedParts.isNullOrEmpty() && parsedParts[0].startsWith("SUBFOLDER:")) {
                         val subSpec = parsedParts[0].removePrefix("SUBFOLDER:")
