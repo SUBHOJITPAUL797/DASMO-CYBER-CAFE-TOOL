@@ -18,8 +18,13 @@ import com.example.data.AppDatabase
 import com.example.data.CompressionPresetSpec
 import com.example.data.DocumentEntity
 import com.example.data.ImageProcessor
+import com.example.data.DiscoveredPcServer
 import com.example.data.LocalDocumentOcrParser
 import com.example.data.LocalOcrRunner
+import com.example.data.LocalPcSecureStorage
+import com.example.data.LocalPcServerConfig
+import com.example.data.LocalPcServerSpec
+import com.example.data.PcServerHealth
 import com.example.data.PortalDocumentPreset
 import com.example.data.PortalPresetMutationResult
 import com.example.data.PortalPresetSpec
@@ -28,12 +33,15 @@ import com.example.data.PortalRuleFormat
 import com.example.data.PresetMutationResult
 import com.example.data.PresetMutationStatus
 import com.example.data.SettingsRepository
+import com.example.data.StorageBackendMode
 import com.example.network.Content
 import com.example.network.DocumentAnalysisResult
 import com.example.network.GeminiRetrofitClient
 import com.example.network.GenerateContentRequest
 import com.example.network.GenerationConfig
 import com.example.network.InlineData
+import com.example.network.LocalPcDiscoveryManager
+import com.example.network.LocalPcDriveClient
 import com.example.network.Part
 import com.example.network.GoogleDriveClient
 import com.example.network.GoogleDriveFolder
@@ -47,6 +55,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -168,6 +177,15 @@ sealed interface DriveFilesUiState {
         get() = (this as? Error)?.message
 }
 
+sealed interface PcConnectionUiState {
+    data object Idle : PcConnectionUiState
+    data object Scanning : PcConnectionUiState
+    data object Pairing : PcConnectionUiState
+    data object Testing : PcConnectionUiState
+    data class Connected(val health: PcServerHealth) : PcConnectionUiState
+    data class Error(val message: String) : PcConnectionUiState
+}
+
 data class PendingDocument(
     val queueId: String,
     val compressedFile: File,
@@ -261,17 +279,55 @@ class HomeViewModel(
     val passportTargetSizeKb = settingsRepository.passportTargetSizeKb
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
-    val passportDriveFolderId = settingsRepository.passportDriveFolderId
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val storageBackendMode: StateFlow<StorageBackendMode> = settingsRepository.storageBackendMode
+        .stateIn(viewModelScope, SharingStarted.Eagerly, StorageBackendMode.GOOGLE_DRIVE)
 
-    val passportDriveFolderName = settingsRepository.passportDriveFolderName
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val localPcConfig: StateFlow<LocalPcServerConfig> = settingsRepository.localPcConfig
+        .stateIn(viewModelScope, SharingStarted.Eagerly, LocalPcServerConfig())
 
-    val printDriveFolderId = settingsRepository.printDriveFolderId
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val _discoveredPcServers = MutableStateFlow<List<DiscoveredPcServer>>(emptyList())
+    val discoveredPcServers: StateFlow<List<DiscoveredPcServer>> = _discoveredPcServers.asStateFlow()
 
-    val printDriveFolderName = settingsRepository.printDriveFolderName
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val _isScanningPcServers = MutableStateFlow(false)
+    val isScanningPcServers: StateFlow<Boolean> = _isScanningPcServers.asStateFlow()
+
+    private val _pcConnectionUiState = MutableStateFlow<PcConnectionUiState>(PcConnectionUiState.Idle)
+    val pcConnectionUiState: StateFlow<PcConnectionUiState> = _pcConnectionUiState.asStateFlow()
+
+    private val _isOpeningRemoteFile = MutableStateFlow(false)
+    val isOpeningRemoteFile: StateFlow<Boolean> = _isOpeningRemoteFile.asStateFlow()
+
+    val passportDriveFolderId: StateFlow<String?> = combine(
+        settingsRepository.storageBackendMode,
+        settingsRepository.passportDriveFolderId,
+        settingsRepository.pcPassportFolderId
+    ) { mode, driveId, pcId ->
+        if (mode == StorageBackendMode.LOCAL_PC) pcId else driveId
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val passportDriveFolderName: StateFlow<String?> = combine(
+        settingsRepository.storageBackendMode,
+        settingsRepository.passportDriveFolderName,
+        settingsRepository.pcPassportFolderName
+    ) { mode, driveName, pcName ->
+        if (mode == StorageBackendMode.LOCAL_PC) pcName else driveName
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val printDriveFolderId: StateFlow<String?> = combine(
+        settingsRepository.storageBackendMode,
+        settingsRepository.printDriveFolderId,
+        settingsRepository.pcPrintFolderId
+    ) { mode, driveId, pcId ->
+        if (mode == StorageBackendMode.LOCAL_PC) pcId else driveId
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val printDriveFolderName: StateFlow<String?> = combine(
+        settingsRepository.storageBackendMode,
+        settingsRepository.printDriveFolderName,
+        settingsRepository.pcPrintFolderName
+    ) { mode, driveName, pcName ->
+        if (mode == StorageBackendMode.LOCAL_PC) pcName else driveName
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val ADMIN_SECURITY_KEY = "DASMO_ADMIN_SEC_26042004_SUBHOJIT_CYBER_KEY"
     private val firestore = FirebaseFirestore.getInstance()
@@ -745,11 +801,48 @@ class HomeViewModel(
     val googleEmail = settingsRepository.googleEmail
         .stateIn(viewModelScope, SharingStarted.Lazily, null)
 
-    val driveFolderId = settingsRepository.driveFolderId
-        .stateIn(viewModelScope, SharingStarted.Lazily, "root")
+    val googleDriveFolderId = settingsRepository.driveFolderId
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "root")
 
-    val driveFolderName = settingsRepository.driveFolderName
-        .stateIn(viewModelScope, SharingStarted.Lazily, "My Drive")
+    val googleDriveFolderName = settingsRepository.driveFolderName
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "My Drive")
+
+    val pcFolderId = settingsRepository.pcFolderId
+        .stateIn(viewModelScope, SharingStarted.Eagerly, LocalPcServerSpec.ROOT_FOLDER_ID)
+
+    val pcFolderName = settingsRepository.pcFolderName
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "PC Root")
+
+    val driveFolderId: StateFlow<String> = combine(
+        settingsRepository.storageBackendMode,
+        settingsRepository.driveFolderId,
+        settingsRepository.pcFolderId
+    ) { mode, gId, pId ->
+        if (mode == StorageBackendMode.LOCAL_PC) pId else gId
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, "root")
+
+    val driveFolderName: StateFlow<String> = combine(
+        settingsRepository.storageBackendMode,
+        settingsRepository.driveFolderName,
+        settingsRepository.pcFolderName
+    ) { mode, gName, pName ->
+        if (mode == StorageBackendMode.LOCAL_PC) pName else gName
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, "My Drive")
+
+    val isLocalPcReady: StateFlow<Boolean> = settingsRepository.localPcConfig
+        .map { cfg -> cfg.isConfiguredAndPaired && LocalPcSecureStorage.loadCredentials(context) != null }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val isActiveDestinationReady: StateFlow<Boolean> = combine(
+        settingsRepository.storageBackendMode,
+        settingsRepository.googleEmail,
+        isLocalPcReady
+    ) { mode, email, pcReady ->
+        when (mode) {
+            StorageBackendMode.LOCAL_PC -> pcReady
+            StorageBackendMode.GOOGLE_DRIVE -> !email.isNullOrBlank()
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     private val _targetSubfolder = MutableStateFlow("")
     val targetSubfolder = _targetSubfolder.asStateFlow()
@@ -810,6 +903,40 @@ class HomeViewModel(
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } catch (_: Exception) {
             true
+        }
+    }
+
+    private fun isLocalLanAvailable(): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val activeNetwork = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private suspend fun isNetworkAvailableForActiveBackend(): Boolean {
+        return when (settingsRepository.storageBackendMode.first()) {
+            StorageBackendMode.LOCAL_PC -> {
+                val cfg = settingsRepository.localPcConfig.first()
+                cfg.host.trim() == "127.0.0.1" || isLocalLanAvailable()
+            }
+            StorageBackendMode.GOOGLE_DRIVE -> isInternetAvailable()
+        }
+    }
+
+    private suspend fun isSyncBackendConfigured(): Boolean {
+        return when (settingsRepository.storageBackendMode.first()) {
+            StorageBackendMode.LOCAL_PC -> {
+                val cfg = settingsRepository.localPcConfig.first()
+                cfg.isConfiguredAndPaired && LocalPcSecureStorage.loadCredentials(context) != null
+            }
+            StorageBackendMode.GOOGLE_DRIVE -> !settingsRepository.googleEmail.first().isNullOrBlank()
         }
     }
 
@@ -927,8 +1054,7 @@ class HomeViewModel(
                 var nextImmediate = immediate
 
                 while (true) {
-                    val email = settingsRepository.googleEmail.first()
-                    if (email.isNullOrBlank()) {
+                    if (!isSyncBackendConfigured()) {
                         DriveAutoSyncScheduler.cancelPendingSync(context)
                         _autoRetrySyncState.value = AutoRetrySyncState.Idle
                         return@launch
@@ -947,7 +1073,7 @@ class HomeViewModel(
                     // Guarantee closed-app & reboot survival via OS-managed Android WorkManager
                     DriveAutoSyncScheduler.enqueuePendingSync(context)
 
-                    if (!isInternetAvailable()) {
+                    if (!isNetworkAvailableForActiveBackend()) {
                         _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(pendingDocs.size)
                         return@launch
                     }
@@ -964,7 +1090,7 @@ class HomeViewModel(
                         val delaySec = backoffScheduleSec[currentAttempt]
                         val nextAttemptNumber = currentAttempt + 1
                         for (secLeft in delaySec downTo 1) {
-                            if (!isInternetAvailable()) {
+                            if (!isNetworkAvailableForActiveBackend()) {
                                 _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(pendingDocs.size)
                                 return@launch
                             }
@@ -999,8 +1125,7 @@ class HomeViewModel(
             return false
         }
         try {
-            val email = settingsRepository.googleEmail.first()
-            if (email.isNullOrBlank()) {
+            if (!isSyncBackendConfigured()) {
                 _autoRetrySyncState.value = AutoRetrySyncState.Idle
                 return false
             }
@@ -1010,7 +1135,7 @@ class HomeViewModel(
                 _autoRetrySyncState.value = AutoRetrySyncState.Idle
                 return false
             }
-            if (!isInternetAvailable()) {
+            if (!isNetworkAvailableForActiveBackend()) {
                 _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(pendingDocs.size)
                 return false
             }
@@ -1019,7 +1144,7 @@ class HomeViewModel(
             var syncedInSweep = 0
 
             for ((idx, doc) in pendingDocs.withIndex()) {
-                if (!isInternetAvailable()) {
+                if (!isNetworkAvailableForActiveBackend()) {
                     val remaining = getEligibleAutoRetryDocuments().size
                     _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(remaining.coerceAtLeast(1))
                     return false
@@ -1092,13 +1217,18 @@ class HomeViewModel(
                 DriveAutoSyncScheduler.cancelPendingSync(context)
                 _autoRetrySyncState.value = AutoRetrySyncState.Idle
                 if (syncedInSweep > 0) {
+                    val targetLabel = if (storageBackendMode.value == StorageBackendMode.LOCAL_PC) {
+                        "PC Local Drive"
+                    } else {
+                        "Google Drive"
+                    }
                     postStatusMessage(
-                        "Auto-synced $syncedInSweep pending upload${if (syncedInSweep == 1) "" else "s"} to Google Drive!",
+                        "Auto-synced $syncedInSweep pending upload${if (syncedInSweep == 1) "" else "s"} to $targetLabel!",
                         StatusBannerTone.SUCCESS
                     )
                 }
                 return false
-            } else if (!isInternetAvailable()) {
+            } else if (!isNetworkAvailableForActiveBackend()) {
                 DriveAutoSyncScheduler.enqueuePendingSync(context)
                 _autoRetrySyncState.value = AutoRetrySyncState.WaitingForNetwork(stillPending.size)
                 return false
@@ -1146,6 +1276,41 @@ class HomeViewModel(
             subFolderCache[cacheKey]?.let { return it }
             val subFolderId = retryIO(times = 3) { 
                 GoogleDriveClient.getOrCreateFolder(token, trimmedSubFolder, parentId) 
+            }
+            if (subFolderId != null) {
+                subFolderCache[cacheKey] = subFolderId
+                return subFolderId
+            }
+            return parentId
+        } finally {
+            subFolderMutex.unlock()
+        }
+    }
+
+    private suspend fun getCachedOrFetchPcSubFolder(
+        pcConfig: LocalPcServerConfig,
+        creds: com.example.data.LocalPcCredentials,
+        subFolderName: String,
+        parentId: String
+    ): String {
+        val trimmedSubFolder = subFolderName.trim()
+        if (trimmedSubFolder.isEmpty()) return parentId
+
+        try {
+            val destinationFolderName = settingsRepository.pcFolderName.first()
+            if (trimmedSubFolder.equals(destinationFolderName.trim(), ignoreCase = true)) {
+                return parentId
+            }
+        } catch (_: Exception) {}
+
+        val cacheKey = "pc:${pcConfig.host}:${pcConfig.port}:$parentId:${trimmedSubFolder.lowercase()}"
+        subFolderCache[cacheKey]?.let { return it }
+
+        subFolderMutex.lock()
+        try {
+            subFolderCache[cacheKey]?.let { return it }
+            val subFolderId = retryIO(times = 2) {
+                LocalPcDriveClient.getOrCreateFolder(pcConfig, creds, trimmedSubFolder, parentId)
             }
             if (subFolderId != null) {
                 subFolderCache[cacheKey] = subFolderId
@@ -1359,19 +1524,75 @@ class HomeViewModel(
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     fun fetchDriveFiles(context: Context) {
-        val email = googleEmail.value
-        if (email.isNullOrEmpty()) {
-            _driveFilesUiState.value = DriveFilesUiState.Idle
-            return
-        }
         viewModelScope.launch {
+            val mode = settingsRepository.storageBackendMode.first()
+            if (mode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val creds = LocalPcSecureStorage.loadCredentials(context)
+                if (!pcConfig.isConfiguredAndPaired || creds == null) {
+                    _driveFilesUiState.value = DriveFilesUiState.Idle
+                    return@launch
+                }
+                val previousFiles = _driveFilesUiState.value.currentFiles
+                _driveFilesUiState.value = DriveFilesUiState.Loading(cachedFiles = previousFiles)
+                try {
+                    val rootFolderId = settingsRepository.pcFolderId.first().ifBlank { LocalPcServerSpec.ROOT_FOLDER_ID }
+                    val rootNameStr = settingsRepository.pcFolderName.first().ifBlank { pcConfig.rootLabel }
+                    val (direct, subFolderDefs) = coroutineScope {
+                        val directDeferred = async(Dispatchers.IO) {
+                            LocalPcDriveClient.listFiles(pcConfig, creds, rootFolderId).also { list ->
+                                list.forEach { it.folderName = rootNameStr }
+                            }
+                        }
+                        val subFoldersDeferred = async(Dispatchers.IO) {
+                            LocalPcDriveClient.listFolders(pcConfig, creds, rootFolderId)
+                        }
+                        Pair(directDeferred.await(), subFoldersDeferred.await())
+                    }
+
+                    val combined = mutableListOf<com.example.network.DriveFile>()
+                    combined.addAll(direct)
+
+                    val limitedSubfolders = subFolderDefs.take(12)
+                    val subFilesLists = coroutineScope {
+                        limitedSubfolders.map { folder ->
+                            async(Dispatchers.IO) {
+                                try {
+                                    LocalPcDriveClient.listFiles(pcConfig, creds, folder.id).also { list ->
+                                        list.forEach { it.folderName = folder.name }
+                                    }
+                                } catch (_: Exception) {
+                                    emptyList()
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    subFilesLists.forEach { combined.addAll(it) }
+
+                    val sorted = combined.sortedByDescending { it.createdTime ?: "" }
+                    _driveFilesUiState.value = DriveFilesUiState.Success(files = sorted)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    _driveFilesUiState.value = DriveFilesUiState.Error(
+                        message = e.localizedMessage ?: e.message ?: "Unable to reach Local PC Server on Wi-Fi",
+                        cachedFiles = previousFiles
+                    )
+                }
+                return@launch
+            }
+
+            val email = googleEmail.value
+            if (email.isNullOrEmpty()) {
+                _driveFilesUiState.value = DriveFilesUiState.Idle
+                return@launch
+            }
             val previousFiles = _driveFilesUiState.value.currentFiles
             _driveFilesUiState.value = DriveFilesUiState.Loading(cachedFiles = previousFiles)
             try {
                 val obtainedToken = getAccessToken(context, email)
                 if (obtainedToken != null) {
-                    val rootFolderId = driveFolderId.value
-                    val rootNameStr = driveFolderName.value ?: "My Drive"
+                    val rootFolderId = settingsRepository.driveFolderId.first()
+                    val rootNameStr = settingsRepository.driveFolderName.first() ?: "My Drive"
 
                     // 1. Fetch direct files & immediate subfolders in parallel
                     val (direct, subFolderDefs) = coroutineScope {
@@ -1422,6 +1643,243 @@ class HomeViewModel(
                     cachedFiles = previousFiles
                 )
             }
+        }
+    }
+
+    fun setStorageBackendMode(context: Context, mode: StorageBackendMode) {
+        viewModelScope.launch {
+            settingsRepository.setStorageBackendMode(mode)
+            subFolderCache.clear()
+            val rootLabel = if (mode == StorageBackendMode.LOCAL_PC) {
+                settingsRepository.localPcConfig.first().rootLabel.ifBlank { "PC Root" }
+            } else {
+                "My Drive"
+            }
+            _folderBrowserState.value = DriveFolderBrowserState(
+                pathStack = listOf(GoogleDriveFolder(LocalPcServerSpec.ROOT_FOLDER_ID, rootLabel))
+            )
+            _driveFilesUiState.value = DriveFilesUiState.Idle
+            fetchDriveFiles(context)
+            autoRetryAttemptCount.set(0)
+            scheduleAutoRetryPendingUploads(reason = "backend_switched_${mode.storageKey}", immediate = true)
+        }
+    }
+
+    fun resetFolderBrowserToActiveRoot() {
+        viewModelScope.launch {
+            val mode = settingsRepository.storageBackendMode.first()
+            val rootLabel = if (mode == StorageBackendMode.LOCAL_PC) {
+                settingsRepository.localPcConfig.first().rootLabel.ifBlank { "PC Root" }
+            } else {
+                "My Drive"
+            }
+            _folderBrowserState.value = DriveFolderBrowserState(
+                pathStack = listOf(GoogleDriveFolder(LocalPcServerSpec.ROOT_FOLDER_ID, rootLabel))
+            )
+        }
+    }
+
+    fun scanLanForPcServers(context: Context) {
+        viewModelScope.launch {
+            _isScanningPcServers.value = true
+            _pcConnectionUiState.value = PcConnectionUiState.Scanning
+            try {
+                val found = LocalPcDiscoveryManager.scanLanForPcServers(context)
+                _discoveredPcServers.value = found
+                _pcConnectionUiState.value = if (found.isEmpty()) {
+                    PcConnectionUiState.Error("No PC server found on Wi-Fi. Make sure DASMO PC Server is running on the same Wi-Fi, or enter IP manually.")
+                } else {
+                    PcConnectionUiState.Idle
+                }
+            } catch (e: Exception) {
+                _pcConnectionUiState.value = PcConnectionUiState.Error(
+                    e.localizedMessage ?: e.message ?: "Wi-Fi discovery failed"
+                )
+            } finally {
+                _isScanningPcServers.value = false
+            }
+        }
+    }
+
+    fun pairWithLocalPc(
+        context: Context,
+        hostInput: String,
+        portInput: String,
+        pinInput: String,
+        useHttps: Boolean,
+        pinnedCertSha256: String = "",
+        switchToLocalAfterPair: Boolean = true,
+        onResult: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        val parsed = LocalPcServerSpec.parseHostAndPort(hostInput, portInput)
+        if (parsed == null) {
+            val msg = "Enter a valid local Wi-Fi IP (e.g. 192.168.1.50) and port (1024-65535)."
+            _pcConnectionUiState.value = PcConnectionUiState.Error(msg)
+            onResult(false, msg)
+            return
+        }
+        val cleanPin = LocalPcServerSpec.normalizePin(pinInput)
+        if (cleanPin.length != 6) {
+            val msg = "Enter the 6-digit pairing PIN displayed on your PC server."
+            _pcConnectionUiState.value = PcConnectionUiState.Error(msg)
+            onResult(false, msg)
+            return
+        }
+
+        val (host, port) = parsed
+        viewModelScope.launch {
+            _pcConnectionUiState.value = PcConnectionUiState.Pairing
+            try {
+                val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "DASMO Android" }
+                val result = LocalPcDriveClient.pairWithPin(
+                    host = host,
+                    port = port,
+                    useHttps = useHttps,
+                    pin = cleanPin,
+                    deviceName = deviceLabel,
+                    pinnedCertSha256 = pinnedCertSha256
+                )
+                LocalPcSecureStorage.saveCredentials(context, result.credentials)
+                settingsRepository.saveLocalPcConfig(result.config)
+                settingsRepository.setPcFolder(LocalPcServerSpec.ROOT_FOLDER_ID, result.config.rootLabel)
+
+                val health = try {
+                    LocalPcDriveClient.verifyAuthenticatedSession(result.config, result.credentials)
+                } catch (_: Exception) {
+                    PcServerHealth(
+                        serverName = result.config.displayName,
+                        rootLabel = result.config.rootLabel,
+                        protocolVersion = LocalPcServerSpec.PROTOCOL_VERSION,
+                        useHttps = result.config.useHttps,
+                        certFingerprintSha256 = result.config.certFingerprintSha256,
+                        freeSpaceBytes = -1L,
+                        pairedDevicesCount = 1
+                    )
+                }
+
+                _pcConnectionUiState.value = PcConnectionUiState.Connected(health)
+                if (switchToLocalAfterPair) {
+                    setStorageBackendMode(context, StorageBackendMode.LOCAL_PC)
+                }
+                val successMsg = "Paired securely with ${result.config.displayName} (${result.config.rootLabel})"
+                postStatusMessage(successMsg, StatusBannerTone.SUCCESS)
+                onResult(true, successMsg)
+            } catch (e: Exception) {
+                e.printStackTrace()
+                val errMsg = e.localizedMessage ?: e.message ?: "Pairing failed"
+                _pcConnectionUiState.value = PcConnectionUiState.Error(errMsg)
+                onResult(false, errMsg)
+            }
+        }
+    }
+
+    fun testLocalPcConnection(context: Context) {
+        viewModelScope.launch {
+            val config = settingsRepository.localPcConfig.first()
+            val creds = LocalPcSecureStorage.loadCredentials(context)
+            if (!config.isConfiguredAndPaired || creds == null) {
+                _pcConnectionUiState.value = PcConnectionUiState.Error("PC Server is not paired yet.")
+                return@launch
+            }
+            _pcConnectionUiState.value = PcConnectionUiState.Testing
+            try {
+                val health = LocalPcDriveClient.verifyAuthenticatedSession(config, creds)
+                settingsRepository.saveLocalPcConfig(
+                    config.copy(
+                        serverName = health.serverName.ifBlank { config.serverName },
+                        rootLabel = health.rootLabel.ifBlank { config.rootLabel }
+                    )
+                )
+                _pcConnectionUiState.value = PcConnectionUiState.Connected(health)
+                postStatusMessage("PC Server online: ${health.serverName} (${health.rootLabel})", StatusBannerTone.SUCCESS)
+            } catch (e: Exception) {
+                val errMsg = e.localizedMessage ?: e.message ?: "Could not reach PC server on Wi-Fi"
+                _pcConnectionUiState.value = PcConnectionUiState.Error(errMsg)
+                postStatusMessage("PC connection failed: $errMsg", StatusBannerTone.ERROR)
+            }
+        }
+    }
+
+    fun unpairLocalPc(context: Context) {
+        viewModelScope.launch {
+            val config = settingsRepository.localPcConfig.first()
+            val creds = LocalPcSecureStorage.loadCredentials(context)
+            LocalPcDriveClient.revokeSelf(config, creds)
+            LocalPcSecureStorage.clearCredentials(context)
+            settingsRepository.clearLocalPcPairing()
+            subFolderCache.clear()
+            _pcConnectionUiState.value = PcConnectionUiState.Idle
+            _folderBrowserState.value = DriveFolderBrowserState(
+                pathStack = listOf(GoogleDriveFolder("root", "My Drive"))
+            )
+            fetchDriveFiles(context)
+            postStatusMessage("Unpaired Local PC Server and switched back to Google Drive.", StatusBannerTone.INFO)
+        }
+    }
+
+    fun clearPcConnectionNotice() {
+        if (_pcConnectionUiState.value is PcConnectionUiState.Error) {
+            _pcConnectionUiState.value = PcConnectionUiState.Idle
+        }
+    }
+
+    fun openRemoteFile(
+        context: Context,
+        file: com.example.network.DriveFile,
+        onError: (String) -> Unit
+    ) {
+        val link = file.webViewLink
+        if (link != null && link.startsWith("dasmo-pc://")) {
+            viewModelScope.launch {
+                _isOpeningRemoteFile.value = true
+                try {
+                    val config = settingsRepository.localPcConfig.first()
+                    val creds = LocalPcSecureStorage.loadCredentials(context)
+                    val remoteId = link.removePrefix("dasmo-pc://")
+                    val localCached = LocalPcDriveClient.downloadFileToCache(
+                        context = context,
+                        config = config,
+                        creds = creds,
+                        remoteFileId = remoteId,
+                        displayFileName = file.name
+                    )
+                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.provider",
+                        localCached
+                    )
+                    val resolvedMime = file.mimeType.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                        ?: when {
+                            file.name.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
+                            file.name.endsWith(".png", ignoreCase = true) -> "image/png"
+                            file.name.endsWith(".webp", ignoreCase = true) -> "image/webp"
+                            file.name.endsWith(".jpg", ignoreCase = true) ||
+                                file.name.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
+                            else -> "*/*"
+                        }
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, resolvedMime)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(viewIntent)
+                } catch (e: Exception) {
+                    onError(e.localizedMessage ?: e.message ?: "Unable to open file from PC")
+                } finally {
+                    _isOpeningRemoteFile.value = false
+                }
+            }
+        } else if (!link.isNullOrBlank()) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            } catch (e: Exception) {
+                onError("Cannot open link: ${e.message}")
+            }
+        } else {
+            onError("No link available for this file")
         }
     }
 
@@ -1601,25 +2059,41 @@ class HomeViewModel(
 
     fun updatePassportDriveFolder(folderId: String, folderName: String) {
         viewModelScope.launch {
-            settingsRepository.setPassportDriveFolder(folderId, folderName)
+            if (settingsRepository.storageBackendMode.first() == StorageBackendMode.LOCAL_PC) {
+                settingsRepository.setPcPassportFolder(folderId, folderName)
+            } else {
+                settingsRepository.setPassportDriveFolder(folderId, folderName)
+            }
         }
     }
 
     fun resetPassportDriveFolder() {
         viewModelScope.launch {
-            settingsRepository.clearPassportDriveFolder()
+            if (settingsRepository.storageBackendMode.first() == StorageBackendMode.LOCAL_PC) {
+                settingsRepository.clearPcPassportFolder()
+            } else {
+                settingsRepository.clearPassportDriveFolder()
+            }
         }
     }
 
     fun updatePrintDriveFolder(folderId: String, folderName: String) {
         viewModelScope.launch {
-            settingsRepository.setPrintDriveFolder(folderId, folderName)
+            if (settingsRepository.storageBackendMode.first() == StorageBackendMode.LOCAL_PC) {
+                settingsRepository.setPcPrintFolder(folderId, folderName)
+            } else {
+                settingsRepository.setPrintDriveFolder(folderId, folderName)
+            }
         }
     }
 
     fun resetPrintDriveFolder() {
         viewModelScope.launch {
-            settingsRepository.clearPrintDriveFolder()
+            if (settingsRepository.storageBackendMode.first() == StorageBackendMode.LOCAL_PC) {
+                settingsRepository.clearPcPrintFolder()
+            } else {
+                settingsRepository.clearPrintDriveFolder()
+            }
         }
     }
 
@@ -1724,8 +2198,36 @@ class HomeViewModel(
     }
 
     fun fetchSubfolders(context: Context, folderId: String = _folderBrowserState.value.currentFolderId) {
-        val email = googleEmail.value ?: return
         viewModelScope.launch {
+            val mode = settingsRepository.storageBackendMode.first()
+            if (mode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val creds = LocalPcSecureStorage.loadCredentials(context)
+                if (!pcConfig.isConfiguredAndPaired || creds == null) {
+                    _folderBrowserState.update {
+                        it.copy(asyncState = FolderBrowserAsyncState.Error("Pair your Local PC Server first to browse PC folders."))
+                    }
+                    return@launch
+                }
+                _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
+                try {
+                    val list = LocalPcDriveClient.listFolders(pcConfig, creds, folderId)
+                    _folderBrowserState.update {
+                        it.copy(
+                            subfolders = list,
+                            asyncState = FolderBrowserAsyncState.Loaded
+                        )
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    _folderBrowserState.update {
+                        it.copy(asyncState = FolderBrowserAsyncState.Error(e.localizedMessage ?: e.message ?: "Failed to load PC folders"))
+                    }
+                }
+                return@launch
+            }
+
+            val email = googleEmail.value ?: return@launch
             _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
             var obtainedToken: String? = null
             try {
@@ -1754,8 +2256,33 @@ class HomeViewModel(
     }
 
     fun navigateToFolder(context: Context, id: String, name: String) {
-        val email = googleEmail.value ?: return
         viewModelScope.launch {
+            val mode = settingsRepository.storageBackendMode.first()
+            if (mode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val creds = LocalPcSecureStorage.loadCredentials(context)
+                if (!pcConfig.isConfiguredAndPaired || creds == null) return@launch
+                _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
+                try {
+                    val list = LocalPcDriveClient.listFolders(pcConfig, creds, id)
+                    _folderBrowserState.update { current ->
+                        val updatedStack = current.pathStack + GoogleDriveFolder(id, name)
+                        current.copy(
+                            pathStack = updatedStack,
+                            subfolders = list,
+                            asyncState = FolderBrowserAsyncState.Loaded
+                        )
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    _folderBrowserState.update {
+                        it.copy(asyncState = FolderBrowserAsyncState.Error(e.localizedMessage ?: e.message ?: "Failed to open PC folder"))
+                    }
+                }
+                return@launch
+            }
+
+            val email = googleEmail.value ?: return@launch
             _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
             var obtainedToken: String? = null
             try {
@@ -1786,9 +2313,40 @@ class HomeViewModel(
     }
 
     fun navigateUp(context: Context) {
-        val email = googleEmail.value ?: return
         viewModelScope.launch {
             if (_folderBrowserState.value.pathStack.size <= 1) return@launch
+            val mode = settingsRepository.storageBackendMode.first()
+            if (mode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val creds = LocalPcSecureStorage.loadCredentials(context)
+                if (!pcConfig.isConfiguredAndPaired || creds == null) return@launch
+                _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
+                try {
+                    val currentStack = _folderBrowserState.value.pathStack
+                    if (currentStack.size > 1) {
+                        val updatedStack = currentStack.dropLast(1)
+                        val parent = updatedStack.last()
+                        val list = LocalPcDriveClient.listFolders(pcConfig, creds, parent.id)
+                        _folderBrowserState.update {
+                            it.copy(
+                                pathStack = updatedStack,
+                                subfolders = list,
+                                asyncState = FolderBrowserAsyncState.Loaded
+                            )
+                        }
+                    } else {
+                        _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loaded) }
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    _folderBrowserState.update {
+                        it.copy(asyncState = FolderBrowserAsyncState.Error(e.localizedMessage ?: e.message ?: "Failed to navigate up"))
+                    }
+                }
+                return@launch
+            }
+
+            val email = googleEmail.value ?: return@launch
             _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
             var obtainedToken: String? = null
             try {
@@ -1825,15 +2383,55 @@ class HomeViewModel(
     }
 
     fun createNewSubfolder(context: Context, name: String, onResult: (Boolean) -> Unit) {
-        val email = googleEmail.value
-        if (email.isNullOrBlank()) {
-            _folderBrowserState.update {
-                it.copy(asyncState = FolderBrowserAsyncState.Error("Please sign in to Google Drive first."))
-            }
-            onResult(false)
-            return
-        }
         viewModelScope.launch {
+            val mode = settingsRepository.storageBackendMode.first()
+            if (mode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val creds = LocalPcSecureStorage.loadCredentials(context)
+                if (!pcConfig.isConfiguredAndPaired || creds == null) {
+                    _folderBrowserState.update {
+                        it.copy(asyncState = FolderBrowserAsyncState.Error("Please pair your Local PC Server first."))
+                    }
+                    onResult(false)
+                    return@launch
+                }
+                _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
+                try {
+                    val targetParentId = _folderBrowserState.value.currentFolderId
+                    val newId = LocalPcDriveClient.getOrCreateFolder(pcConfig, creds, name, targetParentId)
+                    if (newId != null) {
+                        val list = LocalPcDriveClient.listFolders(pcConfig, creds, targetParentId)
+                        _folderBrowserState.update {
+                            it.copy(
+                                subfolders = list,
+                                asyncState = FolderBrowserAsyncState.Loaded
+                            )
+                        }
+                        onResult(true)
+                    } else {
+                        _folderBrowserState.update {
+                            it.copy(asyncState = FolderBrowserAsyncState.Error("Failed to create folder on PC"))
+                        }
+                        onResult(false)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    _folderBrowserState.update {
+                        it.copy(asyncState = FolderBrowserAsyncState.Error(e.localizedMessage ?: e.message ?: "Failed to create PC folder"))
+                    }
+                    onResult(false)
+                }
+                return@launch
+            }
+
+            val email = googleEmail.value
+            if (email.isNullOrBlank()) {
+                _folderBrowserState.update {
+                    it.copy(asyncState = FolderBrowserAsyncState.Error("Please sign in to Google Drive first."))
+                }
+                onResult(false)
+                return@launch
+            }
             _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
             var obtainedToken: String? = null
             try {
@@ -1876,19 +2474,59 @@ class HomeViewModel(
     fun selectCurrentAsDestination() {
         val current = _folderBrowserState.value
         viewModelScope.launch {
-            settingsRepository.setDriveFolder(current.currentFolderId, current.currentFolderName)
+            if (settingsRepository.storageBackendMode.first() == StorageBackendMode.LOCAL_PC) {
+                settingsRepository.setPcFolder(current.currentFolderId, current.currentFolderName)
+            } else {
+                settingsRepository.setDriveFolder(current.currentFolderId, current.currentFolderName)
+            }
         }
     }
 
-    // Resolves standard authorization token asynchronously
+    // Resolves standard authorization token asynchronously (or tests Local PC LAN connection)
     fun testDriveApi(context: Context, email: String?) {
-        if (email == null) {
-            _folderBrowserState.update {
-                it.copy(asyncState = FolderBrowserAsyncState.DiagnosticNotice("No Google account selected.", isSuccess = false))
-            }
-            return
-        }
         viewModelScope.launch {
+            val mode = settingsRepository.storageBackendMode.first()
+            if (mode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val creds = LocalPcSecureStorage.loadCredentials(context)
+                if (!pcConfig.isConfiguredAndPaired || creds == null) {
+                    _folderBrowserState.update {
+                        it.copy(asyncState = FolderBrowserAsyncState.DiagnosticNotice("No Local PC Server paired yet.", isSuccess = false))
+                    }
+                    return@launch
+                }
+                _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
+                try {
+                    val health = LocalPcDriveClient.verifyAuthenticatedSession(pcConfig, creds)
+                    val folders = LocalPcDriveClient.listFolders(pcConfig, creds, LocalPcServerSpec.ROOT_FOLDER_ID)
+                    val freeInfo = if (health.freeSpaceBytes > 0L) " • Free: ${LocalPcServerSpec.formatByteSize(health.freeSpaceBytes)}" else ""
+                    _folderBrowserState.update {
+                        it.copy(
+                            asyncState = FolderBrowserAsyncState.DiagnosticNotice(
+                                "SUCCESS! Connected to ${health.serverName} (${health.rootLabel}). Found ${folders.size} root folders$freeInfo.",
+                                isSuccess = true
+                            )
+                        )
+                    }
+                } catch (e: Exception) {
+                    _folderBrowserState.update {
+                        it.copy(
+                            asyncState = FolderBrowserAsyncState.DiagnosticNotice(
+                                "PC Server Test Failed: ${e.localizedMessage ?: e.message}",
+                                isSuccess = false
+                            )
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            if (email == null) {
+                _folderBrowserState.update {
+                    it.copy(asyncState = FolderBrowserAsyncState.DiagnosticNotice("No Google account selected.", isSuccess = false))
+                }
+                return@launch
+            }
             _folderBrowserState.update {
                 it.copy(asyncState = FolderBrowserAsyncState.Loading)
             }
@@ -2511,6 +3149,138 @@ class HomeViewModel(
 
             updateQueueStatus(queueId, "Syncing directly...", QueueItemPhase.PROCESSING)
 
+            val activeBackendMode = settingsRepository.storageBackendMode.first()
+            if (activeBackendMode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val pcCreds = LocalPcSecureStorage.loadCredentials(context)
+                val pcFolderIdVal = settingsRepository.pcFolderId.first().ifBlank { LocalPcServerSpec.ROOT_FOLDER_ID }
+                val pcFolderNameStr = settingsRepository.pcFolderName.first().ifBlank { pcConfig.rootLabel }
+                if (!pcConfig.isConfiguredAndPaired || pcCreds == null) {
+                    trackedInsertDocId?.let { inFlightDocIds.remove(it) }
+                    postStatusMessage("Local PC Server not paired! Saved locally.", StatusBannerTone.WARNING)
+                    updateQueueStatus(queueId, "Saved locally (Pair PC required)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                    try { pending.compressedFile.delete() } catch (_: Exception) {}
+                    pending.pageFiles?.forEach { file -> try { file.delete() } catch (_: Exception) {} }
+                    return@launch
+                }
+                var shouldTriggerAutoRetry = false
+                try {
+                    var uploadParentId = pcFolderIdVal
+                    val subFolderName = targetSubfolder.value.trim()
+                    if (subFolderName.isNotEmpty()) {
+                        postProcessing("Creating/finding PC folder: $subFolderName...")
+                        updateQueueStatus(queueId, "Finding PC folder: $subFolderName...", QueueItemPhase.PROCESSING)
+                        uploadParentId = getCachedOrFetchPcSubFolder(pcConfig, pcCreds, subFolderName, pcFolderIdVal)
+                    }
+
+                    var isJpgUploaded = false
+                    var isPdfUploaded = false
+
+                    if (format == UploadFormat.JPEG || format == UploadFormat.BOTH) {
+                        postProcessing("Sending image to PC (${pcConfig.displayName})...")
+                        updateQueueStatus(queueId, "Sending image to PC...", QueueItemPhase.PROCESSING)
+                        isJpgUploaded = retryIO(times = 2) {
+                            LocalPcDriveClient.uploadFile(
+                                config = pcConfig,
+                                creds = pcCreds,
+                                file = localCopy,
+                                mimeType = "image/jpeg",
+                                fileName = finalJpgName,
+                                parentId = uploadParentId
+                            )
+                        }
+                    }
+
+                    if (format == UploadFormat.PDF || format == UploadFormat.BOTH) {
+                        if (!localPdf.exists()) {
+                            throw java.io.FileNotFoundException("PDF file not found: ${localPdf.absolutePath}")
+                        }
+                        postProcessing("Sending PDF to PC (${pcConfig.displayName})...")
+                        updateQueueStatus(queueId, "Sending PDF to PC...", QueueItemPhase.PROCESSING)
+                        isPdfUploaded = retryIO(times = 2) {
+                            LocalPcDriveClient.uploadFile(
+                                config = pcConfig,
+                                creds = pcCreds,
+                                file = localPdf,
+                                mimeType = "application/pdf",
+                                fileName = finalPdfName,
+                                parentId = uploadParentId
+                            )
+                        }
+                    }
+
+                    val overallSuccess = when (format) {
+                        UploadFormat.BOTH -> isJpgUploaded && isPdfUploaded
+                        UploadFormat.JPEG -> isJpgUploaded
+                        UploadFormat.PDF -> isPdfUploaded
+                    }
+                    val builtPcPath = LocalPcServerSpec.buildDisplayPath(
+                        mode = StorageBackendMode.LOCAL_PC,
+                        pcServerName = pcConfig.displayName,
+                        folderName = pcFolderNameStr,
+                        subFolderName = subFolderName
+                    )
+
+                    if (overallSuccess && insertId != -1L) {
+                        try {
+                            database.documentDao().updateDocument(
+                                DocumentEntity(
+                                    id = insertId.toInt(),
+                                    fileName = dbFileName,
+                                    personName = checkedPersonName,
+                                    documentType = checkedDocumentType,
+                                    localFilePath = primaryLocalFile.absolutePath,
+                                    timestamp = System.currentTimeMillis(),
+                                    isUploaded = true,
+                                    drivePath = builtPcPath
+                                )
+                            )
+                        } catch (eup: Exception) {
+                            eup.printStackTrace()
+                        }
+                    } else if (!overallSuccess) {
+                        shouldTriggerAutoRetry = true
+                    }
+
+                    val msg = if (overallSuccess) {
+                        "Success! Saved directly to PC (${pcConfig.displayName})"
+                    } else {
+                        "Saved locally — PC Wi-Fi upload will retry automatically."
+                    }
+                    postStatusMessage(
+                        msg,
+                        if (overallSuccess) StatusBannerTone.SUCCESS else StatusBannerTone.WARNING
+                    )
+                    updateQueueStatus(
+                        queueId,
+                        if (overallSuccess) "Saved to PC (${pcConfig.displayName})" else "Saved locally • Auto-retry scheduled",
+                        if (overallSuccess) QueueItemPhase.COMPLETED else QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC
+                    )
+                    viewModelScope.launch {
+                        kotlinx.coroutines.delay(3000)
+                        if (statusMessage.value == msg) clearStatusMessage()
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    shouldTriggerAutoRetry = true
+                    val errMsg = "Saved locally — PC Wi-Fi upload will retry automatically."
+                    postStatusMessage(errMsg, StatusBannerTone.WARNING)
+                    updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                } finally {
+                    trackedInsertDocId?.let { inFlightDocIds.remove(it) }
+                    try { pending.compressedFile.delete() } catch (_: Exception) {}
+                    pending.pageFiles?.forEach { file -> try { file.delete() } catch (_: Exception) {} }
+                    fetchDriveFiles(context)
+                    if (shouldTriggerAutoRetry) {
+                        autoRetryAttemptCount.set(0)
+                        scheduleAutoRetryPendingUploads(reason = "pc_single_upload_failed", immediate = false)
+                    }
+                }
+                return@launch
+            }
+
             if (email.isNullOrEmpty()) {
                 trackedInsertDocId?.let { inFlightDocIds.remove(it) }
                 postStatusMessage("Error: Please sign in to sync with Drive! Saved locally.", StatusBannerTone.WARNING)
@@ -2859,11 +3629,168 @@ class HomeViewModel(
                 }
             }
 
+            val activeMode = settingsRepository.storageBackendMode.first()
+            val subFolderName = targetSubfolder.value.trim()
+
+            if (activeMode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val pcCreds = LocalPcSecureStorage.loadCredentials(context)
+                if (!pcConfig.isConfiguredAndPaired || pcCreds == null) {
+                    updateQueueStatus(queueId, "Saved locally (Pair PC required)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                    return false
+                }
+                var pcUploadSuccess = false
+                backgroundUploadMutex.withLock {
+                    val pcDefaultFolderId = settingsRepository.pcFolderId.first().ifBlank { LocalPcServerSpec.ROOT_FOLDER_ID }
+                    val pcDefaultFolderName = settingsRepository.pcFolderName.first().ifBlank { pcConfig.rootLabel }
+                    val pendingPassportPrefs = context.getSharedPreferences("passport_pending_targets", Context.MODE_PRIVATE)
+                    val pendingUploadPrefs = context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
+                    val savedPendingRaw = if (isPassportDocument) {
+                        pendingPassportPrefs.getString(dbFileName, null)
+                    } else {
+                        pendingUploadPrefs.getString(dbFileName, null)
+                    }
+                    val parsedPendingParts = savedPendingRaw?.split("|", limit = 2)
+
+                    var uploadParentId: String
+                    var resolvedCustomFolderName: String? = null
+                    if (isPassportDocument) {
+                        val rawCustom = parsedPendingParts?.getOrNull(0)?.removePrefix("PC:")?.takeIf { it.isNotBlank() }
+                        val safeCustom = rawCustom?.let { LocalPcServerSpec.sanitizeRelativePath(it) }
+                        val customId = safeCustom
+                            ?: settingsRepository.pcPassportFolderId.first()?.takeIf { it.isNotBlank() }
+                        val customName = parsedPendingParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                            ?: settingsRepository.pcPassportFolderName.first()?.takeIf { it.isNotBlank() }
+                        uploadParentId = customId ?: pcDefaultFolderId
+                        resolvedCustomFolderName = customName ?: pcDefaultFolderName
+                    } else if (!parsedPendingParts.isNullOrEmpty() && parsedPendingParts[0].startsWith("PC_SUBFOLDER:")) {
+                        val subSpec = parsedPendingParts[0].removePrefix("PC_SUBFOLDER:")
+                        val baseParentId = LocalPcServerSpec.sanitizeRelativePath(
+                            subSpec.substringBefore(":", pcDefaultFolderId)
+                        ) ?: pcDefaultFolderId
+                        val pendingSubName = subSpec.substringAfter(":", "").trim()
+                        uploadParentId = if (pendingSubName.isNotEmpty()) {
+                            updateQueueStatus(queueId, "Locating PC folder: $pendingSubName...", QueueItemPhase.PROCESSING)
+                            getCachedOrFetchPcSubFolder(pcConfig, pcCreds, pendingSubName, baseParentId)
+                        } else {
+                            baseParentId
+                        }
+                        resolvedCustomFolderName = parsedPendingParts.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    } else if (!parsedPendingParts.isNullOrEmpty() && parsedPendingParts[0].startsWith("PC:")) {
+                        uploadParentId = LocalPcServerSpec.sanitizeRelativePath(
+                            parsedPendingParts[0].removePrefix("PC:")
+                        ) ?: pcDefaultFolderId
+                        resolvedCustomFolderName = parsedPendingParts.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    } else {
+                        uploadParentId = pcDefaultFolderId
+                        if (subFolderName.isNotEmpty()) {
+                            updateQueueStatus(queueId, "Locating PC folder: $subFolderName...", QueueItemPhase.PROCESSING)
+                            uploadParentId = getCachedOrFetchPcSubFolder(pcConfig, pcCreds, subFolderName, pcDefaultFolderId)
+                        }
+                    }
+
+                    var isJpgUploaded = false
+                    var isPdfUploaded = false
+
+                    if (format == UploadFormat.JPEG || format == UploadFormat.BOTH) {
+                        if (!safeLocalJpg.exists()) {
+                            throw java.io.FileNotFoundException("JPEG file not found: ${safeLocalJpg.absolutePath}")
+                        }
+                        updateQueueStatus(queueId, "Sending image to PC...", QueueItemPhase.PROCESSING)
+                        isJpgUploaded = retryIO(times = 2) {
+                            LocalPcDriveClient.uploadFile(
+                                config = pcConfig,
+                                creds = pcCreds,
+                                file = safeLocalJpg,
+                                mimeType = "image/jpeg",
+                                fileName = finalJpgName,
+                                parentId = uploadParentId,
+                                oldFileName = oldJpgName
+                            )
+                        }
+                    }
+
+                    if (format == UploadFormat.PDF || format == UploadFormat.BOTH) {
+                        if (!safeLocalPdf.exists()) {
+                            throw java.io.FileNotFoundException("PDF file not found: ${safeLocalPdf.absolutePath}")
+                        }
+                        updateQueueStatus(queueId, "Sending PDF to PC...", QueueItemPhase.PROCESSING)
+                        isPdfUploaded = retryIO(times = 2) {
+                            LocalPcDriveClient.uploadFile(
+                                config = pcConfig,
+                                creds = pcCreds,
+                                file = safeLocalPdf,
+                                mimeType = "application/pdf",
+                                fileName = finalPdfName,
+                                parentId = uploadParentId,
+                                oldFileName = oldPdfName
+                            )
+                        }
+                    }
+
+                    val overallSuccess = when (format) {
+                        UploadFormat.BOTH -> isJpgUploaded && isPdfUploaded
+                        UploadFormat.JPEG -> isJpgUploaded
+                        UploadFormat.PDF -> isPdfUploaded
+                    }
+
+                    val builtPcPath = if (resolvedCustomFolderName != null) {
+                        LocalPcServerSpec.buildDisplayPath(
+                            mode = StorageBackendMode.LOCAL_PC,
+                            pcServerName = pcConfig.displayName,
+                            folderName = resolvedCustomFolderName
+                        )
+                    } else {
+                        LocalPcServerSpec.buildDisplayPath(
+                            mode = StorageBackendMode.LOCAL_PC,
+                            pcServerName = pcConfig.displayName,
+                            folderName = pcDefaultFolderName,
+                            subFolderName = subFolderName
+                        )
+                    }
+
+                    if (overallSuccess) {
+                        if (isPassportDocument) {
+                            pendingPassportPrefs.edit().remove(dbFileName).apply()
+                        }
+                        pendingUploadPrefs.edit().remove(dbFileName).apply()
+                        if (insertId != -1L) {
+                            try {
+                                database.documentDao().updateDocument(
+                                    DocumentEntity(
+                                        id = insertId.toInt(),
+                                        fileName = dbFileName,
+                                        personName = checkedPersonName,
+                                        documentType = checkedDocumentType,
+                                        localFilePath = primaryLocalFile.absolutePath,
+                                        timestamp = System.currentTimeMillis(),
+                                        isUploaded = true,
+                                        drivePath = builtPcPath
+                                    )
+                                )
+                            } catch (eup: Exception) {
+                                eup.printStackTrace()
+                            }
+                        }
+                        fetchDriveFiles(context)
+                        updateQueueStatus(queueId, "Saved to PC (${pcConfig.displayName})", QueueItemPhase.COMPLETED)
+                        pcUploadSuccess = true
+                    } else {
+                        updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                    }
+                }
+                if (!pcUploadSuccess && !isAutoRetrySweep) {
+                    showUploadFailedNotification(context, checkedPersonName, checkedDocumentType)
+                    autoRetryAttemptCount.set(0)
+                    scheduleAutoRetryPendingUploads(reason = "pc_background_upload_failed", immediate = false)
+                }
+                return pcUploadSuccess
+            }
+
             updateQueueStatus(queueId, "Authorizing Google Drive...", QueueItemPhase.PROCESSING)
             
             val email = settingsRepository.googleEmail.first()
             val folderId = settingsRepository.driveFolderId.first()
-            val subFolderName = targetSubfolder.value.trim()
             
             if (email.isNullOrEmpty()) {
                 updateQueueStatus(queueId, "Saved locally (Sign-In required)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
@@ -2893,7 +3820,7 @@ class HomeViewModel(
                 var uploadParentId: String
                 var resolvedCustomFolderName: String? = null
                 if (isPassportDocument) {
-                    val customId = parsedPendingParts?.getOrNull(0)?.takeIf { it.isNotBlank() }
+                    val customId = parsedPendingParts?.getOrNull(0)?.takeIf { it.isNotBlank() && !it.startsWith("PC:") }
                         ?: settingsRepository.passportDriveFolderId.first()?.takeIf { it.isNotBlank() }
                     val customName = parsedPendingParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
                         ?: settingsRepository.passportDriveFolderName.first()?.takeIf { it.isNotBlank() }
@@ -2910,7 +3837,7 @@ class HomeViewModel(
                         baseParentId
                     }
                     resolvedCustomFolderName = parsedPendingParts.getOrNull(1)?.takeIf { it.isNotBlank() }
-                } else if (!parsedPendingParts.isNullOrEmpty() && parsedPendingParts[0].isNotBlank()) {
+                } else if (!parsedPendingParts.isNullOrEmpty() && parsedPendingParts[0].isNotBlank() && !parsedPendingParts[0].startsWith("PC")) {
                     uploadParentId = parsedPendingParts[0]
                     resolvedCustomFolderName = parsedPendingParts.getOrNull(1)?.takeIf { it.isNotBlank() }
                 } else {
@@ -3270,10 +4197,47 @@ class HomeViewModel(
                     ImageProcessor.exportToPublicDocuments(context, safeLocalCopy, finalFileName, "application/pdf")
                     
                     var isUploaded = false
+                    val activeMode = settingsRepository.storageBackendMode.first()
                     val email = googleEmail.value
-                    if (!email.isNullOrEmpty()) {
+                    val pcConfig = settingsRepository.localPcConfig.first()
+                    val pcCreds = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                        LocalPcSecureStorage.loadCredentials(context)
+                    } else null
+                    val hasRemoteConfigured = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                        pcConfig.isConfiguredAndPaired && pcCreds != null
+                    } else {
+                        !email.isNullOrEmpty()
+                    }
+                    val defaultDestName = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                        settingsRepository.pcFolderName.first().ifBlank { pcConfig.rootLabel }
+                    } else {
+                        settingsRepository.driveFolderName.first() ?: "Root"
+                    }
+                    val effectiveFolderName = folderName.trim().ifEmpty { defaultDestName }
+                    val effectiveMergeFolderId = folderId ?: driveFolderId.value
+
+                    if (activeMode == StorageBackendMode.LOCAL_PC && pcConfig.isConfiguredAndPaired && pcCreds != null) {
+                        updateQueueStatus(queueId, "Sending merged PDF to PC...", QueueItemPhase.PROCESSING)
+                        isUploaded = try {
+                            retryIO(times = 2) {
+                                LocalPcDriveClient.uploadFile(
+                                    config = pcConfig,
+                                    creds = pcCreds,
+                                    file = safeLocalCopy,
+                                    mimeType = "application/pdf",
+                                    fileName = finalFileName,
+                                    parentId = effectiveMergeFolderId
+                                )
+                            }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (uploadEx: Exception) {
+                            uploadEx.printStackTrace()
+                            false
+                        }
+                    } else if (activeMode == StorageBackendMode.GOOGLE_DRIVE && !email.isNullOrEmpty()) {
                         updateQueueStatus(queueId, "Uploading PDF to Drive...", QueueItemPhase.PROCESSING)
-                        val uploadParentId = folderId ?: driveFolderId.value
+                        val uploadParentId = folderId ?: settingsRepository.driveFolderId.first()
 
                         isUploaded = try {
                             val (uploaded, _) = uploadFileWithAuthRetry(
@@ -3298,16 +4262,24 @@ class HomeViewModel(
                             false
                         }
                     }
-                    
-                    val defaultDriveFolderNameStr = settingsRepository.driveFolderName.first() ?: "Root"
-                    val effectiveFolderName = folderName.trim().ifEmpty { defaultDriveFolderNameStr }
-                    val effectiveMergeFolderId = folderId ?: driveFolderId.value
-                    val builtDrivePath = if (isUploaded) "My Drive/$effectiveFolderName" else null
 
-                    if (!isUploaded && !email.isNullOrEmpty() && effectiveMergeFolderId.isNotBlank()) {
+                    val builtDrivePath = if (isUploaded) {
+                        LocalPcServerSpec.buildDisplayPath(
+                            mode = activeMode,
+                            pcServerName = pcConfig.displayName,
+                            folderName = effectiveFolderName
+                        )
+                    } else null
+
+                    if (!isUploaded && hasRemoteConfigured && effectiveMergeFolderId.isNotBlank()) {
+                        val targetKey = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                            "PC:$effectiveMergeFolderId|$effectiveFolderName"
+                        } else {
+                            "$effectiveMergeFolderId|$effectiveFolderName"
+                        }
                         context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
                             .edit()
-                            .putString(finalFileName, "$effectiveMergeFolderId|$effectiveFolderName")
+                            .putString(finalFileName, targetKey)
                             .apply()
                     }
 
@@ -3326,17 +4298,17 @@ class HomeViewModel(
                         updateQueueDocId(queueId, id.toInt())
                     }
                     
-                    val mergeSuccessPhase = if (isUploaded || email.isNullOrEmpty()) QueueItemPhase.COMPLETED else QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC
-                    val mergeStatusLabel = if (isUploaded || email.isNullOrEmpty()) "Completed - Merged successfully!" else "Saved locally • Auto-retry scheduled"
+                    val mergeSuccessPhase = if (isUploaded || !hasRemoteConfigured) QueueItemPhase.COMPLETED else QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC
+                    val mergeStatusLabel = if (isUploaded || !hasRemoteConfigured) "Completed - Merged successfully!" else "Saved locally • Auto-retry scheduled"
                     updateQueueStatus(queueId, mergeStatusLabel, mergeSuccessPhase)
                     postStatusMessage(
-                        if (isUploaded || email.isNullOrEmpty()) "Merged successfully!" else "Merged locally — auto-retrying Google Drive upload...",
-                        if (isUploaded || email.isNullOrEmpty()) StatusBannerTone.SUCCESS else StatusBannerTone.WARNING
+                        if (isUploaded || !hasRemoteConfigured) "Merged successfully!" else "Merged locally — auto-retrying upload...",
+                        if (isUploaded || !hasRemoteConfigured) StatusBannerTone.SUCCESS else StatusBannerTone.WARNING
                     )
                     updatePublicFolderSize()
                     if (isUploaded) {
                         fetchDriveFiles(context)
-                    } else if (!email.isNullOrEmpty()) {
+                    } else if (hasRemoteConfigured) {
                         autoRetryAttemptCount.set(0)
                         scheduleAutoRetryPendingUploads(reason = "merge_upload_failed", immediate = false)
                     }
@@ -3839,11 +4811,43 @@ class HomeViewModel(
                 }
 
                 var isUploadedToDrive = false
+                val activeMode = settingsRepository.storageBackendMode.first()
                 val email = googleEmail.value
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val pcCreds = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                    LocalPcSecureStorage.loadCredentials(context)
+                } else null
+                val isTargetReady = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                    pcConfig.isConfiguredAndPaired && pcCreds != null
+                } else {
+                    !email.isNullOrBlank()
+                }
                 val effectiveFolderId = targetFolderId?.ifBlank { "root" } ?: "root"
-                val effectiveFolderName = targetFolderName.trim().ifEmpty { "My Drive" }
+                val effectiveFolderName = targetFolderName.trim().ifEmpty {
+                    if (activeMode == StorageBackendMode.LOCAL_PC) pcConfig.rootLabel else "My Drive"
+                }
 
-                if (uploadToDrive && !email.isNullOrBlank()) {
+                if (uploadToDrive && activeMode == StorageBackendMode.LOCAL_PC && pcConfig.isConfiguredAndPaired && pcCreds != null) {
+                    postProcessing("Sending $humanDocType to PC ($effectiveFolderName)...")
+                    updateQueueStatus(queueId, "Sending to PC ($effectiveFolderName)...", QueueItemPhase.PROCESSING)
+                    isUploadedToDrive = try {
+                        retryIO(times = 2) {
+                            LocalPcDriveClient.uploadFile(
+                                config = pcConfig,
+                                creds = pcCreds,
+                                file = persistentFile,
+                                mimeType = "image/jpeg",
+                                fileName = finalFileName,
+                                parentId = effectiveFolderId
+                            )
+                        }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (uploadEx: Exception) {
+                        uploadEx.printStackTrace()
+                        false
+                    }
+                } else if (uploadToDrive && activeMode == StorageBackendMode.GOOGLE_DRIVE && !email.isNullOrBlank()) {
                     postProcessing("Uploading $humanDocType to Drive ($effectiveFolderName)...")
                     updateQueueStatus(queueId, "Uploading to $effectiveFolderName...", QueueItemPhase.PROCESSING)
 
@@ -3873,11 +4877,22 @@ class HomeViewModel(
                     }
                 }
 
-                val builtDrivePath = if (isUploadedToDrive) "My Drive/$effectiveFolderName" else null
+                val builtDrivePath = if (isUploadedToDrive) {
+                    LocalPcServerSpec.buildDisplayPath(
+                        mode = activeMode,
+                        pcServerName = pcConfig.displayName,
+                        folderName = effectiveFolderName
+                    )
+                } else null
                 if (uploadToDrive && !isUploadedToDrive) {
+                    val encodedTarget = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                        "PC:$effectiveFolderId|$effectiveFolderName"
+                    } else {
+                        "$effectiveFolderId|$effectiveFolderName"
+                    }
                     context.getSharedPreferences("passport_pending_targets", Context.MODE_PRIVATE)
                         .edit()
-                        .putString(finalFileName, "$effectiveFolderId|$effectiveFolderName")
+                        .putString(finalFileName, encodedTarget)
                         .apply()
                 }
                 val entity = DocumentEntity(
@@ -3902,23 +4917,25 @@ class HomeViewModel(
                 updatePublicFolderSize()
 
                 val finalKb = ((persistentFile.length() + 512L) / 1024L).coerceAtLeast(1L)
+                val destBrand = if (activeMode == StorageBackendMode.LOCAL_PC) "PC (${pcConfig.displayName})" else "Google Drive"
 
                 if (uploadToDrive) {
                     if (isUploadedToDrive) {
-                        updateQueueStatus(queueId, "Uploaded to $effectiveFolderName (${finalKb} KB)", QueueItemPhase.COMPLETED)
-                        postStatusMessage("Uploaded $finalFileName (${finalKb} KB) to Drive ($effectiveFolderName)", StatusBannerTone.SUCCESS)
+                        updateQueueStatus(queueId, "Saved to $effectiveFolderName (${finalKb} KB)", QueueItemPhase.COMPLETED)
+                        postStatusMessage("Uploaded $finalFileName (${finalKb} KB) to $destBrand ($effectiveFolderName)", StatusBannerTone.SUCCESS)
                         fetchDriveFiles(context)
-                        onResult(true, "Uploaded to Google Drive ($effectiveFolderName) • ${finalKb} KB ($finalFileName)", true)
-                    } else if (email.isNullOrBlank()) {
-                        updateQueueStatus(queueId, "Saved locally (Sign in to Drive)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
-                        postStatusMessage("Saved locally (${finalKb} KB). Sign in with Google to upload to Drive.", StatusBannerTone.WARNING)
-                        onResult(false, "Saved to phone ($finalFileName, ${finalKb} KB), but Google Drive account is not signed in.", false)
+                        onResult(true, "Uploaded to $destBrand ($effectiveFolderName) • ${finalKb} KB ($finalFileName)", true)
+                    } else if (!isTargetReady) {
+                        val needMsg = if (activeMode == StorageBackendMode.LOCAL_PC) "Pair PC Server" else "Sign in to Drive"
+                        updateQueueStatus(queueId, "Saved locally ($needMsg)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                        postStatusMessage("Saved locally (${finalKb} KB). $needMsg to upload.", StatusBannerTone.WARNING)
+                        onResult(false, "Saved to phone ($finalFileName, ${finalKb} KB), but $destBrand is not connected.", false)
                     } else {
                         updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
-                        postStatusMessage("Saved locally (${finalKb} KB) — Drive upload will retry automatically.", StatusBannerTone.WARNING)
+                        postStatusMessage("Saved locally (${finalKb} KB) — upload will retry automatically.", StatusBannerTone.WARNING)
                         autoRetryAttemptCount.set(0)
                         scheduleAutoRetryPendingUploads(reason = "passport_upload_failed", immediate = false)
-                        onResult(false, "Saved to phone ($finalFileName, ${finalKb} KB). Drive upload failed — retrying automatically in background.", false)
+                        onResult(false, "Saved to phone ($finalFileName, ${finalKb} KB). Upload failed — retrying automatically in background.", false)
                     }
                 } else {
                     postStatusMessage("Saved $finalFileName (${finalKb} KB) to Documents/Dasmo Scan", StatusBannerTone.SUCCESS)
@@ -3981,11 +4998,43 @@ class HomeViewModel(
                 }
 
                 var isUploadedToDrive = false
+                val activeMode = settingsRepository.storageBackendMode.first()
                 val email = googleEmail.value
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val pcCreds = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                    LocalPcSecureStorage.loadCredentials(context)
+                } else null
+                val isTargetReady = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                    pcConfig.isConfiguredAndPaired && pcCreds != null
+                } else {
+                    !email.isNullOrBlank()
+                }
                 val effectiveFolderId = targetFolderId?.ifBlank { "root" } ?: "root"
-                val effectiveFolderName = targetFolderName.trim().ifEmpty { "My Drive" }
+                val effectiveFolderName = targetFolderName.trim().ifEmpty {
+                    if (activeMode == StorageBackendMode.LOCAL_PC) pcConfig.rootLabel else "My Drive"
+                }
 
-                if (uploadToDrive && !email.isNullOrBlank()) {
+                if (uploadToDrive && activeMode == StorageBackendMode.LOCAL_PC && pcConfig.isConfiguredAndPaired && pcCreds != null) {
+                    postProcessing("Sending A4 Print PDF ($safePages page${if (safePages == 1) "" else "s"}) to PC ($effectiveFolderName)...")
+                    updateQueueStatus(queueId, "Sending to PC ($effectiveFolderName)...", QueueItemPhase.PROCESSING)
+                    isUploadedToDrive = try {
+                        retryIO(times = 2) {
+                            LocalPcDriveClient.uploadFile(
+                                config = pcConfig,
+                                creds = pcCreds,
+                                file = persistentFile,
+                                mimeType = "application/pdf",
+                                fileName = finalFileName,
+                                parentId = effectiveFolderId
+                            )
+                        }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (uploadEx: Exception) {
+                        uploadEx.printStackTrace()
+                        false
+                    }
+                } else if (uploadToDrive && activeMode == StorageBackendMode.GOOGLE_DRIVE && !email.isNullOrBlank()) {
                     postProcessing("Uploading A4 Print PDF ($safePages page${if (safePages == 1) "" else "s"}) to $effectiveFolderName...")
                     updateQueueStatus(queueId, "Uploading to $effectiveFolderName...", QueueItemPhase.PROCESSING)
 
@@ -4015,11 +5064,22 @@ class HomeViewModel(
                     }
                 }
 
-                val builtDrivePath = if (isUploadedToDrive) "My Drive/$effectiveFolderName" else null
+                val builtDrivePath = if (isUploadedToDrive) {
+                    LocalPcServerSpec.buildDisplayPath(
+                        mode = activeMode,
+                        pcServerName = pcConfig.displayName,
+                        folderName = effectiveFolderName
+                    )
+                } else null
                 if (uploadToDrive && !isUploadedToDrive) {
+                    val encodedTarget = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                        "PC:$effectiveFolderId|$effectiveFolderName"
+                    } else {
+                        "$effectiveFolderId|$effectiveFolderName"
+                    }
                     context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
                         .edit()
-                        .putString(finalFileName, "$effectiveFolderId|$effectiveFolderName")
+                        .putString(finalFileName, encodedTarget)
                         .apply()
                 }
 
@@ -4050,23 +5110,25 @@ class HomeViewModel(
                 } else {
                     "$finalKb KB"
                 }
+                val destBrand = if (activeMode == StorageBackendMode.LOCAL_PC) "PC (${pcConfig.displayName})" else "Print Folder"
 
                 if (uploadToDrive) {
                     if (isUploadedToDrive) {
-                        updateQueueStatus(queueId, "Uploaded to $effectiveFolderName ($sizeLabel)", QueueItemPhase.COMPLETED)
-                        postStatusMessage("Uploaded $finalFileName ($sizeLabel) to Print Folder ($effectiveFolderName)", StatusBannerTone.SUCCESS)
+                        updateQueueStatus(queueId, "Saved to $effectiveFolderName ($sizeLabel)", QueueItemPhase.COMPLETED)
+                        postStatusMessage("Uploaded $finalFileName ($sizeLabel) to $destBrand ($effectiveFolderName)", StatusBannerTone.SUCCESS)
                         fetchDriveFiles(context)
-                        onResult(true, "Uploaded $safePages-page A4 PDF ($sizeLabel) to $effectiveFolderName", true, persistentFile)
-                    } else if (email.isNullOrBlank()) {
-                        updateQueueStatus(queueId, "Saved locally (Sign in to Drive)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
-                        postStatusMessage("Print PDF saved locally ($sizeLabel). Sign in with Google to upload to Print Folder.", StatusBannerTone.WARNING)
-                        onResult(true, "Saved to Documents/Dasmo Scan ($sizeLabel). Sign in with Google to sync.", false, persistentFile)
+                        onResult(true, "Sent $safePages-page A4 PDF ($sizeLabel) to $effectiveFolderName", true, persistentFile)
+                    } else if (!isTargetReady) {
+                        val needMsg = if (activeMode == StorageBackendMode.LOCAL_PC) "Pair PC Server" else "Sign in to Drive"
+                        updateQueueStatus(queueId, "Saved locally ($needMsg)", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
+                        postStatusMessage("Print PDF saved locally ($sizeLabel). $needMsg to upload.", StatusBannerTone.WARNING)
+                        onResult(true, "Saved to Documents/Dasmo Scan ($sizeLabel). $needMsg to sync.", false, persistentFile)
                     } else {
                         updateQueueStatus(queueId, "Saved locally • Auto-retry scheduled", QueueItemPhase.SAVED_LOCALLY_NEEDS_SYNC)
                         postStatusMessage("Print PDF saved locally ($sizeLabel) — uploading in background.", StatusBannerTone.WARNING)
                         autoRetryAttemptCount.set(0)
                         scheduleAutoRetryPendingUploads(reason = "print_pdf_upload_failed", immediate = false)
-                        onResult(true, "Saved locally ($sizeLabel). Drive upload retrying automatically in background.", false, persistentFile)
+                        onResult(true, "Saved locally ($sizeLabel). Upload retrying automatically in background.", false, persistentFile)
                     }
                 } else {
                     postStatusMessage("Print PDF saved ($sizeLabel) to Documents/Dasmo Scan", StatusBannerTone.SUCCESS)
@@ -4377,9 +5439,23 @@ class HomeViewModel(
                             mimeType = outMimeType
                         )
 
+                        val activeMode = settingsRepository.storageBackendMode.first()
                         val email = settingsRepository.googleEmail.first()
-                        val defaultFolderId = settingsRepository.driveFolderId.first().ifBlank { "root" }
-                        val defaultFolderName = settingsRepository.driveFolderName.first() ?: "My Drive"
+                        val pcConfig = settingsRepository.localPcConfig.first()
+                        val pcCreds = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                            LocalPcSecureStorage.loadCredentials(context)
+                        } else null
+
+                        val defaultFolderId = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                            settingsRepository.pcFolderId.first().ifBlank { LocalPcServerSpec.ROOT_FOLDER_ID }
+                        } else {
+                            settingsRepository.driveFolderId.first().ifBlank { "root" }
+                        }
+                        val defaultFolderName = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                            settingsRepository.pcFolderName.first().ifBlank { pcConfig.rootLabel }
+                        } else {
+                            settingsRepository.driveFolderName.first() ?: "My Drive"
+                        }
                         val subFolderName = targetSubfolder.value.trim()
                         val driveFolderLabel = if (subFolderName.isNotEmpty()) {
                             "$defaultFolderName/$subFolderName"
@@ -4390,7 +5466,12 @@ class HomeViewModel(
                         var isUploadedToDrive = false
                         var resolvedParentId = defaultFolderId
                         var subfolderResolved = subFolderName.isEmpty()
-                        val shouldAttemptDrive = uploadToDrive && !email.isNullOrBlank()
+                        val shouldAttemptDrive = uploadToDrive && if (activeMode == StorageBackendMode.LOCAL_PC) {
+                            pcConfig.isConfiguredAndPaired && pcCreds != null
+                        } else {
+                            !email.isNullOrBlank()
+                        }
+                        val destShortName = if (activeMode == StorageBackendMode.LOCAL_PC) "PC (${pcConfig.displayName})" else "Google Drive"
 
                         if (shouldAttemptDrive) {
                             _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
@@ -4399,50 +5480,72 @@ class HomeViewModel(
                                 pageCount = outcome.pageCount,
                                 progressFraction = 0.96f,
                                 statusLabel = if (finalOutputPdf) {
-                                    "Uploading shrunk PDF to Google Drive..."
+                                    "Uploading shrunk PDF to $destShortName..."
                                 } else {
-                                    "Uploading shrunk image to Google Drive..."
+                                    "Uploading shrunk image to $destShortName..."
                                 },
                                 sourceKind = current.sourceKind
                             )
 
                             isUploadedToDrive = try {
-                                val initialToken = getAccessToken(context, email!!)
-                                if (initialToken != null) {
+                                if (activeMode == StorageBackendMode.LOCAL_PC && pcCreds != null) {
                                     if (subFolderName.isNotEmpty()) {
-                                        resolvedParentId = getCachedOrFetchSubFolder(
-                                            initialToken,
+                                        resolvedParentId = getCachedOrFetchPcSubFolder(
+                                            pcConfig,
+                                            pcCreds,
                                             subFolderName,
                                             defaultFolderId
                                         )
                                         subfolderResolved = true
                                     }
-                                    val (uploaded, _) = uploadFileWithAuthRetry(
-                                        context = context,
-                                        email = email,
-                                        initialToken = initialToken,
-                                        onStatusUpdate = { statusMsg ->
-                                            _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
-                                                displayName = current.displayName,
-                                                originalBytes = current.originalBytes,
-                                                pageCount = outcome.pageCount,
-                                                progressFraction = 0.97f,
-                                                statusLabel = statusMsg,
-                                                sourceKind = current.sourceKind
-                                            )
-                                        }
-                                    ) { token ->
-                                        GoogleDriveClient.uploadFile(
-                                            accessToken = token,
+                                    retryIO(times = 2) {
+                                        LocalPcDriveClient.uploadFile(
+                                            config = pcConfig,
+                                            creds = pcCreds,
                                             file = outcome.outputFile,
                                             mimeType = outMimeType,
                                             fileName = finalFileName,
                                             parentId = resolvedParentId
                                         )
                                     }
-                                    uploaded
                                 } else {
-                                    false
+                                    val initialToken = getAccessToken(context, email!!)
+                                    if (initialToken != null) {
+                                        if (subFolderName.isNotEmpty()) {
+                                            resolvedParentId = getCachedOrFetchSubFolder(
+                                                initialToken,
+                                                subFolderName,
+                                                defaultFolderId
+                                            )
+                                            subfolderResolved = true
+                                        }
+                                        val (uploaded, _) = uploadFileWithAuthRetry(
+                                            context = context,
+                                            email = email,
+                                            initialToken = initialToken,
+                                            onStatusUpdate = { statusMsg ->
+                                                _shrinkPdfUiState.value = ShrinkPdfUiState.Compressing(
+                                                    displayName = current.displayName,
+                                                    originalBytes = current.originalBytes,
+                                                    pageCount = outcome.pageCount,
+                                                    progressFraction = 0.97f,
+                                                    statusLabel = statusMsg,
+                                                    sourceKind = current.sourceKind
+                                                )
+                                            }
+                                        ) { token ->
+                                            GoogleDriveClient.uploadFile(
+                                                accessToken = token,
+                                                file = outcome.outputFile,
+                                                mimeType = outMimeType,
+                                                fileName = finalFileName,
+                                                parentId = resolvedParentId
+                                            )
+                                        }
+                                        uploaded
+                                    } else {
+                                        false
+                                    }
                                 }
                             } catch (ce: kotlinx.coroutines.CancellationException) {
                                 throw ce
@@ -4455,10 +5558,18 @@ class HomeViewModel(
                         if (shouldAttemptDrive && !isUploadedToDrive) {
                             val safeSub = subFolderName.replace("|", "_")
                             val safeLabel = driveFolderLabel.replace("|", "/")
-                            val encodedTarget = if (subfolderResolved) {
-                                "$resolvedParentId|$safeLabel"
+                            val encodedTarget = if (activeMode == StorageBackendMode.LOCAL_PC) {
+                                if (subfolderResolved) {
+                                    "PC:$resolvedParentId|$safeLabel"
+                                } else {
+                                    "PC_SUBFOLDER:$defaultFolderId:$safeSub|$safeLabel"
+                                }
                             } else {
-                                "SUBFOLDER:$defaultFolderId:$safeSub|$safeLabel"
+                                if (subfolderResolved) {
+                                    "$resolvedParentId|$safeLabel"
+                                } else {
+                                    "SUBFOLDER:$defaultFolderId:$safeSub|$safeLabel"
+                                }
                             }
                             context.getSharedPreferences("pending_upload_targets", Context.MODE_PRIVATE)
                                 .edit()
@@ -4483,7 +5594,13 @@ class HomeViewModel(
                             localFilePath = outcome.outputFile.absolutePath,
                             timestamp = System.currentTimeMillis(),
                             isUploaded = isUploadedToDrive,
-                            drivePath = if (isUploadedToDrive) "My Drive/$driveFolderLabel" else null
+                            drivePath = if (isUploadedToDrive) {
+                                LocalPcServerSpec.buildDisplayPath(
+                                    mode = activeMode,
+                                    pcServerName = pcConfig.displayName,
+                                    folderName = driveFolderLabel
+                                )
+                            } else null
                         )
                         val insertedId = database.documentDao().insertDocument(entity)
                         if (insertedId != -1L) {
@@ -4504,9 +5621,9 @@ class HomeViewModel(
                         val shortType = if (finalOutputPdf) "PDF" else "Image"
                         postStatusMessage(
                             if (isUploadedToDrive) {
-                                "Shrunk $shortType to ${finalKb} KB & uploaded to Drive!"
+                                "Shrunk $shortType to ${finalKb} KB & uploaded to $destShortName!"
                             } else if (shouldAttemptDrive) {
-                                "Shrunk $shortType to ${finalKb} KB — auto-uploading to Drive in background."
+                                "Shrunk $shortType to ${finalKb} KB — auto-uploading to $destShortName in background."
                             } else {
                                 "Shrunk $shortType saved (${finalKb} KB) to Documents/Dasmo Scan"
                             },

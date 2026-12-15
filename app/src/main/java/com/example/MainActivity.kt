@@ -320,6 +320,16 @@ fun MainScreen(
     }
 
     val googleEmail by viewModel.googleEmail.collectAsStateWithLifecycle()
+    val storageBackendMode by viewModel.storageBackendMode.collectAsStateWithLifecycle()
+    val localPcConfig by viewModel.localPcConfig.collectAsStateWithLifecycle()
+    val isLocalPcReady by viewModel.isLocalPcReady.collectAsStateWithLifecycle()
+    val isActiveDestinationReady by viewModel.isActiveDestinationReady.collectAsStateWithLifecycle()
+    val discoveredPcServers by viewModel.discoveredPcServers.collectAsStateWithLifecycle()
+    val isScanningPcServers by viewModel.isScanningPcServers.collectAsStateWithLifecycle()
+    val pcConnectionUiState by viewModel.pcConnectionUiState.collectAsStateWithLifecycle()
+    val isOpeningRemoteFile by viewModel.isOpeningRemoteFile.collectAsStateWithLifecycle()
+    val pcFolderName by viewModel.pcFolderName.collectAsStateWithLifecycle()
+    val googleDriveFolderName by viewModel.googleDriveFolderName.collectAsStateWithLifecycle()
     val driveFolderId by viewModel.driveFolderId.collectAsStateWithLifecycle()
     val driveFolderName by viewModel.driveFolderName.collectAsStateWithLifecycle()
     val passportDriveFolderId by viewModel.passportDriveFolderId.collectAsStateWithLifecycle()
@@ -1754,6 +1764,22 @@ fun MainScreen(
                                 .padding(horizontal = 16.dp, vertical = 6.dp)
                         ) {
                             Column(modifier = Modifier.padding(14.dp)) {
+                                com.example.ui.StorageDestinationModeToggle(
+                                    activeMode = storageBackendMode,
+                                    isPcPaired = isLocalPcReady,
+                                    pcServerName = localPcConfig.displayName,
+                                    onSelectGoogleDrive = {
+                                        viewModel.setStorageBackendMode(context, com.example.data.StorageBackendMode.GOOGLE_DRIVE)
+                                    },
+                                    onSelectLocalPc = {
+                                        if (isLocalPcReady) {
+                                            viewModel.setStorageBackendMode(context, com.example.data.StorageBackendMode.LOCAL_PC)
+                                        } else {
+                                            activeTab = AppScreenTab.SYNC
+                                        }
+                                    }
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1768,12 +1794,14 @@ fun MainScreen(
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
                                     }
+                                    val rootPrefix = if (storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC) "PC" else "Root"
                                     Text(
-                                        text = "Root: ${driveFolderName ?: "My Drive"}",
+                                        text = "$rootPrefix: ${driveFolderName ?: "My Drive"}",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = if (storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC) Color(0xFF0E7C66) else MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.clickable {
+                                            viewModel.resetFolderBrowserToActiveRoot()
                                             activeFolderPickerState = ActiveFolderPickerState.Open(FolderPickerPurpose.DEFAULT_SYNC_FOLDER)
                                         }
                                     )
@@ -2621,7 +2649,7 @@ fun MainScreen(
                             }
                         }
 
-                        if (isDriveFilesLoading) {
+                        if (isDriveFilesLoading || isOpeningRemoteFile) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2632,7 +2660,12 @@ fun MainScreen(
                                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                                     Spacer(modifier = Modifier.height(16.dp))
                                     Text(
-                                        "Loading captures from Google Drive sections...",
+                                        text = when {
+                                            isOpeningRemoteFile -> "Opening file from PC over Wi-Fi..."
+                                            storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC ->
+                                                "Loading files from PC (${localPcConfig.displayName})..."
+                                            else -> "Loading captures from Google Drive sections..."
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = Color.Gray
                                     )
@@ -2667,6 +2700,8 @@ fun MainScreen(
                                 }
                             }
 
+                            val isPcMode = storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC
+                            val badgeColor = if (isPcMode) Color(0xFF0E7C66) else Color(0xFF4CAF50)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2675,24 +2710,28 @@ fun MainScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (searchQuery.isEmpty()) "Google Drive Files (${driveFiles.size})" else "Matches Found (${filteredDriveFiles.size})",
+                                    text = if (searchQuery.isEmpty()) {
+                                        if (isPcMode) "PC Local Files (${driveFiles.size})" else "Google Drive Files (${driveFiles.size})"
+                                    } else {
+                                        "Matches Found (${filteredDriveFiles.size})"
+                                    },
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Text(
-                                    text = "LIVE SYNCED",
+                                    text = if (isPcMode) "WIFI LAN LIVE" else "LIVE SYNCED",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.ExtraBold,
-                                    color = Color(0xFF4CAF50),
+                                    color = badgeColor,
                                     modifier = Modifier
-                                        .background(Color(0xFF4CAF50).copy(alpha = 0.16f), shape = RoundedCornerShape(6.dp))
-                                        .border(1.dp, Color(0xFF4CAF50).copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                                        .background(badgeColor.copy(alpha = 0.16f), shape = RoundedCornerShape(6.dp))
+                                        .border(1.dp, badgeColor.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
                                         .padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
 
-                            if (googleEmail.isNullOrEmpty()) {
+                            if (!isActiveDestinationReady) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -2701,9 +2740,13 @@ fun MainScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        Icon(Icons.Default.Lock, contentDescription = "Sign In Required", modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Icon(Icons.Default.Lock, contentDescription = "Connection Required", modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                         Text(
-                                            text = "Please sign in to Google Drive (in the Sync tab) to view your remote synced files.",
+                                            text = if (isPcMode) {
+                                                "Pair your PC Local Server in the Sync tab to view and open your PC folders right here."
+                                            } else {
+                                                "Please sign in to Google Drive (in the Sync tab) to view your remote synced files."
+                                            },
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             style = MaterialTheme.typography.bodyMedium,
                                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -2722,7 +2765,15 @@ fun MainScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = if (searchQuery.isEmpty()) "No files found inside the sync directory or your document subfolder sections." else "No matching Drive files found.",
+                                        text = if (searchQuery.isEmpty()) {
+                                            if (isPcMode) {
+                                                "No files found in ${driveFolderName} on ${localPcConfig.displayName}."
+                                            } else {
+                                                "No files found inside the sync directory or your document subfolder sections."
+                                            }
+                                        } else {
+                                            "No matching files found."
+                                        },
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         style = MaterialTheme.typography.bodyMedium,
                                         textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -2742,17 +2793,9 @@ fun MainScreen(
                                     ) { index ->
                                         val file = filteredDriveFiles[index]
                                         DriveFileItem(file) {
-                                            file.webViewLink?.let { link ->
-                                                try {
-                                                    val intent = android.content.Intent(
-                                                        android.content.Intent.ACTION_VIEW,
-                                                        android.net.Uri.parse(link)
-                                                    )
-                                                    context.startActivity(intent)
-                                                } catch (e: Exception) {
-                                                    Toast.makeText(context, "Cannot open link: ${e.message}", Toast.LENGTH_LONG).show()
-                                                }
-                                            } ?: Toast.makeText(context, "No web link available for this file", Toast.LENGTH_SHORT).show()
+                                            viewModel.openRemoteFile(context, file) { err ->
+                                                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                            }
                                         }
                                     }
                                 }
@@ -2769,9 +2812,81 @@ fun MainScreen(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
+                        // Active Upload Destination Switcher
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(20.dp),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "ACTIVE STORAGE DESTINATION",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                com.example.ui.StorageDestinationModeToggle(
+                                    activeMode = storageBackendMode,
+                                    isPcPaired = isLocalPcReady,
+                                    pcServerName = localPcConfig.displayName,
+                                    onSelectGoogleDrive = {
+                                        viewModel.setStorageBackendMode(context, com.example.data.StorageBackendMode.GOOGLE_DRIVE)
+                                    },
+                                    onSelectLocalPc = {
+                                        if (isLocalPcReady) {
+                                            viewModel.setStorageBackendMode(context, com.example.data.StorageBackendMode.LOCAL_PC)
+                                        } else {
+                                            Toast.makeText(context, "Pair your PC Local Server below first.", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+
+                        // Local PC Server (Wi-Fi LAN) Card
+                        com.example.ui.LocalPcSyncManagementCard(
+                            activeMode = storageBackendMode,
+                            pcConfig = localPcConfig,
+                            isPcReady = isLocalPcReady,
+                            pcFolderName = pcFolderName,
+                            discoveredServers = discoveredPcServers,
+                            isScanning = isScanningPcServers,
+                            connectionState = pcConnectionUiState,
+                            onSelectBackendMode = { mode ->
+                                viewModel.setStorageBackendMode(context, mode)
+                            },
+                            onScanWifi = { viewModel.scanLanForPcServers(context) },
+                            onPairPc = { host, port, pin, https, fp ->
+                                viewModel.pairWithLocalPc(
+                                    context = context,
+                                    hostInput = host,
+                                    portInput = port,
+                                    pinInput = pin,
+                                    useHttps = https,
+                                    pinnedCertSha256 = fp
+                                )
+                            },
+                            onTestConnection = { viewModel.testLocalPcConnection(context) },
+                            onChangePcFolder = {
+                                viewModel.resetFolderBrowserToActiveRoot()
+                                activeFolderPickerState = ActiveFolderPickerState.Open(FolderPickerPurpose.DEFAULT_SYNC_FOLDER)
+                            },
+                            onUnpairPc = { viewModel.unpairLocalPc(context) },
+                            onDismissNotice = { viewModel.clearPcConnectionNotice() }
+                        )
+
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             shape = RoundedCornerShape(24.dp),
+                            border = if (storageBackendMode == com.example.data.StorageBackendMode.GOOGLE_DRIVE) {
+                                BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                            } else {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            },
                             elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -2857,13 +2972,13 @@ fun MainScreen(
                                             modifier = Modifier.weight(1f).padding(end = 12.dp)
                                         ) {
                                             Text(
-                                                text = "DESTINATION FOLDER",
+                                                text = "GOOGLE DRIVE FOLDER",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                             Text(
-                                                text = driveFolderName,
+                                                text = googleDriveFolderName,
                                                 style = MaterialTheme.typography.bodyLarge,
                                                 fontWeight = FontWeight.ExtraBold,
                                                 color = MaterialTheme.colorScheme.onSurface
@@ -2871,6 +2986,10 @@ fun MainScreen(
                                         }
                                         Button(
                                             onClick = {
+                                                if (storageBackendMode != com.example.data.StorageBackendMode.GOOGLE_DRIVE) {
+                                                    viewModel.setStorageBackendMode(context, com.example.data.StorageBackendMode.GOOGLE_DRIVE)
+                                                }
+                                                viewModel.resetFolderBrowserToActiveRoot()
                                                 activeFolderPickerState = ActiveFolderPickerState.Open(FolderPickerPurpose.DEFAULT_SYNC_FOLDER)
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondaryContainer, contentColor = MaterialTheme.colorScheme.onSecondaryContainer)
@@ -3723,7 +3842,15 @@ fun MainScreen(
                                         Text("Google Account: ${googleEmail ?: "Not Connected"}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                                         Text("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         Text("Device ID: $deviceId", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text("Drive Target: $driveFolderName", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            text = if (storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC) {
+                                                "Active Target: PC (${localPcConfig.displayName}) / $driveFolderName"
+                                            } else {
+                                                "Active Target: Google Drive / $driveFolderName"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
                                 }
 
@@ -4108,7 +4235,13 @@ fun MainScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Column {
                                 Text(
-                                    text = if (currentMergeDialog.folderId != null) currentMergeDialog.folderName else "Select Drive Folder",
+                                    text = if (currentMergeDialog.folderId != null) {
+                                        currentMergeDialog.folderName
+                                    } else if (storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC) {
+                                        "Select PC Folder"
+                                    } else {
+                                        "Select Drive Folder"
+                                    },
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface
@@ -5295,14 +5428,17 @@ fun MainScreen(
         val currentFolderPickerPurpose = openFolderPicker.purpose
         val expandedNewFolder = openFolderPicker.newFolderInput as? NewFolderInputState.Expanded
         val folderSearchQuery = openFolderPicker.searchQuery
-        val isSignedInToDrive = !googleEmail.isNullOrBlank()
+        val isPcStorageMode = storageBackendMode == com.example.data.StorageBackendMode.LOCAL_PC
+        val isSignedInToDrive = isActiveDestinationReady
+        val remoteProviderName = if (isPcStorageMode) "PC (${localPcConfig.displayName})" else "Google Drive"
 
-        LaunchedEffect(openFolderPicker.purpose) {
+        LaunchedEffect(openFolderPicker.purpose, storageBackendMode) {
             viewModel.clearFolderError()
+            viewModel.resetFolderBrowserToActiveRoot()
         }
 
-        LaunchedEffect(currentFolderId, googleEmail) {
-            if (googleEmail != null) {
+        LaunchedEffect(currentFolderId, isActiveDestinationReady, storageBackendMode) {
+            if (isActiveDestinationReady) {
                 viewModel.fetchSubfolders(context, currentFolderId)
             }
         }
@@ -5312,10 +5448,10 @@ fun MainScreen(
             title = {
                 Text(
                     text = when (currentFolderPickerPurpose) {
-                        FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER -> "Select Passport Drive Folder"
-                        FolderPickerPurpose.PRINT_DESTINATION_FOLDER -> "Select Print Drive Folder"
+                        FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER -> "Select Passport Folder ($remoteProviderName)"
+                        FolderPickerPurpose.PRINT_DESTINATION_FOLDER -> "Select Print Folder ($remoteProviderName)"
                         FolderPickerPurpose.MERGE_DESTINATION_FOLDER -> "Select Merged PDF Folder"
-                        FolderPickerPurpose.DEFAULT_SYNC_FOLDER -> "Select Drive Destination"
+                        FolderPickerPurpose.DEFAULT_SYNC_FOLDER -> "Select $remoteProviderName Folder"
                     },
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
@@ -5328,10 +5464,10 @@ fun MainScreen(
                 ) {
                     Text(
                         text = when (currentFolderPickerPurpose) {
-                            FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER -> "Choose or create the Google Drive folder where your Passport photos and 4×6 print sheets will be uploaded."
-                            FolderPickerPurpose.PRINT_DESTINATION_FOLDER -> "Choose or create the Google Drive folder where Print Studio A4 PDFs will be saved for PC printing."
-                            FolderPickerPurpose.MERGE_DESTINATION_FOLDER -> "Choose or create the Google Drive folder for your merged PDF document."
-                            FolderPickerPurpose.DEFAULT_SYNC_FOLDER -> "Decide where to store your PDFs and scanned images. Navigate, click to enter subfolders, or create new ones."
+                            FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER -> "Choose or create the $remoteProviderName folder where your Passport photos and print sheets will be saved."
+                            FolderPickerPurpose.PRINT_DESTINATION_FOLDER -> "Choose or create the $remoteProviderName folder where Print Studio A4 PDFs will be saved for PC printing."
+                            FolderPickerPurpose.MERGE_DESTINATION_FOLDER -> "Choose or create the $remoteProviderName folder for your merged PDF document."
+                            FolderPickerPurpose.DEFAULT_SYNC_FOLDER -> "Choose where to store your PDFs and scanned images on $remoteProviderName. Navigate into subfolders or create new ones."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -5343,7 +5479,11 @@ fun MainScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "Sign in with your Google Account first to browse or select Google Drive folders.",
+                                text = if (isPcStorageMode) {
+                                    "Pair your Local PC Server in the Sync tab first to browse or select PC folders."
+                                } else {
+                                    "Sign in with your Google Account first to browse or select Google Drive folders."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.padding(12.dp)
@@ -5364,7 +5504,11 @@ fun MainScreen(
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(
-                                    text = if (activeDiagnostic.isSuccess) "✅ Drive Diagnostic Passed:" else "⚠️ Drive Diagnostic Failed:",
+                                    text = if (activeDiagnostic.isSuccess) {
+                                        if (isPcStorageMode) "✅ PC Connection Passed:" else "✅ Drive Diagnostic Passed:"
+                                    } else {
+                                        if (isPcStorageMode) "⚠️ PC Connection Failed:" else "⚠️ Drive Diagnostic Failed:"
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (activeDiagnostic.isSuccess)
                                         MaterialTheme.colorScheme.onPrimaryContainer
@@ -5392,7 +5536,7 @@ fun MainScreen(
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(
-                                    text = "⚠️ Google API Notice / Error:",
+                                    text = if (isPcStorageMode) "⚠️ PC Server Notice / Error:" else "⚠️ Google API Notice / Error:",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     fontWeight = FontWeight.Bold
@@ -5642,13 +5786,17 @@ fun MainScreen(
                             FolderPickerPurpose.PASSPORT_DESTINATION_FOLDER -> {
                                 viewModel.updatePassportDriveFolder(
                                     folderId = currentFolderId.ifBlank { "root" },
-                                    folderName = currentFolderName.ifBlank { "My Drive" }
+                                    folderName = currentFolderName.ifBlank {
+                                        if (isPcStorageMode) localPcConfig.rootLabel else "My Drive"
+                                    }
                                 )
                             }
                             FolderPickerPurpose.PRINT_DESTINATION_FOLDER -> {
                                 viewModel.updatePrintDriveFolder(
                                     folderId = currentFolderId.ifBlank { "root" },
-                                    folderName = currentFolderName.ifBlank { "My Drive" }
+                                    folderName = currentFolderName.ifBlank {
+                                        if (isPcStorageMode) localPcConfig.rootLabel else "My Drive"
+                                    }
                                 )
                             }
                             FolderPickerPurpose.DEFAULT_SYNC_FOLDER -> {

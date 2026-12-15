@@ -37,6 +37,21 @@ class SettingsRepository(private val context: Context) {
     private val ACTIVE_PORTAL_RULE_ID = stringPreferencesKey("active_portal_rule_id")
     private val PRINT_DRIVE_FOLDER_ID = stringPreferencesKey("print_drive_folder_id")
     private val PRINT_DRIVE_FOLDER_NAME = stringPreferencesKey("print_drive_folder_name")
+    private val STORAGE_BACKEND_MODE = stringPreferencesKey("storage_backend_mode")
+    private val PC_SERVER_HOST = stringPreferencesKey("pc_server_host")
+    private val PC_SERVER_PORT = intPreferencesKey("pc_server_port")
+    private val PC_SERVER_USE_HTTPS = androidx.datastore.preferences.core.booleanPreferencesKey("pc_server_use_https")
+    private val PC_SERVER_NAME = stringPreferencesKey("pc_server_name")
+    private val PC_SERVER_ROOT_LABEL = stringPreferencesKey("pc_server_root_label")
+    private val PC_SERVER_CERT_SHA256 = stringPreferencesKey("pc_server_cert_sha256")
+    private val PC_SERVER_PAIRED = androidx.datastore.preferences.core.booleanPreferencesKey("pc_server_paired")
+    private val PC_SERVER_PAIRED_AT = androidx.datastore.preferences.core.longPreferencesKey("pc_server_paired_at")
+    private val PC_FOLDER_ID = stringPreferencesKey("pc_folder_id")
+    private val PC_FOLDER_NAME = stringPreferencesKey("pc_folder_name")
+    private val PC_PASSPORT_FOLDER_ID = stringPreferencesKey("pc_passport_folder_id")
+    private val PC_PASSPORT_FOLDER_NAME = stringPreferencesKey("pc_passport_folder_name")
+    private val PC_PRINT_FOLDER_ID = stringPreferencesKey("pc_print_folder_id")
+    private val PC_PRINT_FOLDER_NAME = stringPreferencesKey("pc_print_folder_name")
 
     val customSizePresetsKb: Flow<List<Int>> = context.dataStore.data
         .map { preferences ->
@@ -86,6 +101,47 @@ class SettingsRepository(private val context: Context) {
         .map { preferences ->
             preferences[PRINT_DRIVE_FOLDER_NAME]
         }
+
+    val storageBackendMode: Flow<StorageBackendMode> = context.dataStore.data
+        .map { preferences ->
+            StorageBackendMode.fromKey(preferences[STORAGE_BACKEND_MODE])
+        }
+
+    val localPcConfig: Flow<LocalPcServerConfig> = context.dataStore.data
+        .map { preferences ->
+            LocalPcServerConfig(
+                host = preferences[PC_SERVER_HOST] ?: "",
+                port = preferences[PC_SERVER_PORT] ?: LocalPcServerSpec.DEFAULT_PORT,
+                useHttps = preferences[PC_SERVER_USE_HTTPS] ?: false,
+                serverName = preferences[PC_SERVER_NAME] ?: "",
+                rootLabel = preferences[PC_SERVER_ROOT_LABEL] ?: "PC Root",
+                certFingerprintSha256 = preferences[PC_SERVER_CERT_SHA256] ?: "",
+                isPaired = preferences[PC_SERVER_PAIRED] ?: false,
+                pairedAtMillis = preferences[PC_SERVER_PAIRED_AT] ?: 0L
+            )
+        }
+
+    val pcFolderId: Flow<String> = context.dataStore.data
+        .map { preferences ->
+            preferences[PC_FOLDER_ID] ?: LocalPcServerSpec.ROOT_FOLDER_ID
+        }
+
+    val pcFolderName: Flow<String> = context.dataStore.data
+        .map { preferences ->
+            preferences[PC_FOLDER_NAME] ?: (preferences[PC_SERVER_ROOT_LABEL] ?: "PC Root")
+        }
+
+    val pcPassportFolderId: Flow<String?> = context.dataStore.data
+        .map { preferences -> preferences[PC_PASSPORT_FOLDER_ID] }
+
+    val pcPassportFolderName: Flow<String?> = context.dataStore.data
+        .map { preferences -> preferences[PC_PASSPORT_FOLDER_NAME] }
+
+    val pcPrintFolderId: Flow<String?> = context.dataStore.data
+        .map { preferences -> preferences[PC_PRINT_FOLDER_ID] }
+
+    val pcPrintFolderName: Flow<String?> = context.dataStore.data
+        .map { preferences -> preferences[PC_PRINT_FOLDER_NAME] }
 
     val batchPagesPerDoc: Flow<Int> = context.dataStore.data
         .map { preferences ->
@@ -284,6 +340,80 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { preferences ->
             preferences.remove(PRINT_DRIVE_FOLDER_ID)
             preferences.remove(PRINT_DRIVE_FOLDER_NAME)
+        }
+    }
+
+    suspend fun setStorageBackendMode(mode: StorageBackendMode) {
+        context.dataStore.edit { preferences ->
+            preferences[STORAGE_BACKEND_MODE] = mode.storageKey
+        }
+    }
+
+    suspend fun saveLocalPcConfig(config: LocalPcServerConfig) {
+        context.dataStore.edit { preferences ->
+            preferences[PC_SERVER_HOST] = config.host.trim()
+            preferences[PC_SERVER_PORT] = config.port
+            preferences[PC_SERVER_USE_HTTPS] = config.useHttps
+            preferences[PC_SERVER_NAME] = config.serverName.trim()
+            preferences[PC_SERVER_ROOT_LABEL] = config.rootLabel.trim().ifEmpty { "PC Root" }
+            preferences[PC_SERVER_CERT_SHA256] = config.certFingerprintSha256.trim()
+            preferences[PC_SERVER_PAIRED] = config.isPaired
+            preferences[PC_SERVER_PAIRED_AT] = config.pairedAtMillis
+        }
+    }
+
+    suspend fun clearLocalPcPairing() {
+        context.dataStore.edit { preferences ->
+            preferences[PC_SERVER_PAIRED] = false
+            preferences[PC_SERVER_PAIRED_AT] = 0L
+            preferences[PC_SERVER_CERT_SHA256] = ""
+            preferences.remove(PC_FOLDER_ID)
+            preferences.remove(PC_FOLDER_NAME)
+            preferences.remove(PC_PASSPORT_FOLDER_ID)
+            preferences.remove(PC_PASSPORT_FOLDER_NAME)
+            preferences.remove(PC_PRINT_FOLDER_ID)
+            preferences.remove(PC_PRINT_FOLDER_NAME)
+            if (StorageBackendMode.fromKey(preferences[STORAGE_BACKEND_MODE]) == StorageBackendMode.LOCAL_PC) {
+                preferences[STORAGE_BACKEND_MODE] = StorageBackendMode.GOOGLE_DRIVE.storageKey
+            }
+        }
+    }
+
+    suspend fun setPcFolder(id: String, name: String) {
+        val safeId = LocalPcServerSpec.sanitizeRelativePath(id) ?: LocalPcServerSpec.ROOT_FOLDER_ID
+        context.dataStore.edit { preferences ->
+            preferences[PC_FOLDER_ID] = safeId
+            preferences[PC_FOLDER_NAME] = name.trim().ifEmpty { "PC Root" }
+        }
+    }
+
+    suspend fun setPcPassportFolder(id: String, name: String) {
+        val safeId = LocalPcServerSpec.sanitizeRelativePath(id) ?: LocalPcServerSpec.ROOT_FOLDER_ID
+        context.dataStore.edit { preferences ->
+            preferences[PC_PASSPORT_FOLDER_ID] = safeId
+            preferences[PC_PASSPORT_FOLDER_NAME] = name.trim().ifEmpty { "PC Root" }
+        }
+    }
+
+    suspend fun clearPcPassportFolder() {
+        context.dataStore.edit { preferences ->
+            preferences.remove(PC_PASSPORT_FOLDER_ID)
+            preferences.remove(PC_PASSPORT_FOLDER_NAME)
+        }
+    }
+
+    suspend fun setPcPrintFolder(id: String, name: String) {
+        val safeId = LocalPcServerSpec.sanitizeRelativePath(id) ?: LocalPcServerSpec.ROOT_FOLDER_ID
+        context.dataStore.edit { preferences ->
+            preferences[PC_PRINT_FOLDER_ID] = safeId
+            preferences[PC_PRINT_FOLDER_NAME] = name.trim().ifEmpty { "PC Root" }
+        }
+    }
+
+    suspend fun clearPcPrintFolder() {
+        context.dataStore.edit { preferences ->
+            preferences.remove(PC_PRINT_FOLDER_ID)
+            preferences.remove(PC_PRINT_FOLDER_NAME)
         }
     }
 

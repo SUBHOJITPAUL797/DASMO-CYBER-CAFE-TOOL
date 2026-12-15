@@ -21,8 +21,12 @@ import androidx.work.WorkerParameters
 import com.example.MainActivity
 import com.example.data.AppDatabase
 import com.example.data.DocumentEntity
+import com.example.data.LocalPcSecureStorage
+import com.example.data.LocalPcServerSpec
 import com.example.data.SettingsRepository
+import com.example.data.StorageBackendMode
 import com.example.network.GoogleDriveClient
+import com.example.network.LocalPcDriveClient
 import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.UserRecoverableAuthException
 import kotlinx.coroutines.CancellationException
@@ -101,10 +105,7 @@ class DriveAutoSyncWorker(
 
         try {
             val settingsRepository = SettingsRepository(applicationContext)
-            val email = settingsRepository.googleEmail.first()
-            if (email.isNullOrBlank()) {
-                return@withContext Result.success()
-            }
+            val activeMode = settingsRepository.storageBackendMode.first()
 
             val database = AppDatabase.getInstance(applicationContext)
             val allDocs = database.documentDao().getAllDocuments().first()
@@ -134,8 +135,147 @@ class DriveAutoSyncWorker(
 
             val actionableDocs = eligibleDocs.filter { it.id !in DriveSyncCoordination.inFlightDocIds }
             if (actionableDocs.isEmpty()) {
-                // Foreground ViewModel is actively uploading these right now; re-check soon if app closes
                 return@withContext Result.retry()
+            }
+
+            if (activeMode == StorageBackendMode.LOCAL_PC) {
+                val pcConfig = settingsRepository.localPcConfig.first()
+                val pcCreds = LocalPcSecureStorage.loadCredentials(applicationContext)
+                if (!pcConfig.isConfiguredAndPaired || pcCreds == null) {
+                    return@withContext Result.success()
+                }
+                val pcDefaultFolderId = settingsRepository.pcFolderId.first().ifBlank { LocalPcServerSpec.ROOT_FOLDER_ID }
+                val pcDefaultFolderName = settingsRepository.pcFolderName.first().ifBlank { pcConfig.rootLabel }
+                val targetSubfolder = settingsRepository.targetSubfolder.first().trim()
+                val pcPassportFolderId = settingsRepository.pcPassportFolderId.first()
+                val pcPassportFolderName = settingsRepository.pcPassportFolderName.first()
+                var cachedPcSubId: String? = null
+                var syncedCount = 0
+                var hasTransientFailures = false
+
+                for (doc in actionableDocs) {
+                    if (!DriveSyncCoordination.inFlightDocIds.add(doc.id)) continue
+                    try {
+                        val file = resolveLocalFileForRetry(doc) ?: continue
+                        val isPdf = doc.fileName.endsWith(".pdf", ignoreCase = true) ||
+                            file.name.endsWith(".pdf", ignoreCase = true)
+                        val mimeType = if (isPdf) "application/pdf" else "image/jpeg"
+                        val isPassportDoc = doc.documentType.startsWith("Passport", ignoreCase = true)
+                        val savedPendingRaw = if (isPassportDoc) {
+                            pendingPassportPrefs.getString(doc.fileName, null)
+                        } else {
+                            pendingUploadPrefs.getString(doc.fileName, null)
+                        }
+                        val parsedParts = savedPendingRaw?.split("|", limit = 2)
+                        val uploadParentId: String
+                        val builtPcPath: String
+
+                        if (isPassportDoc) {
+                            val rawCustom = parsedParts?.getOrNull(0)?.removePrefix("PC:")?.takeIf { it.isNotBlank() }
+                            val customId = rawCustom?.let { LocalPcServerSpec.sanitizeRelativePath(it) }
+                                ?: pcPassportFolderId?.takeIf { it.isNotBlank() }
+                            val customName = parsedParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                                ?: pcPassportFolderName?.takeIf { it.isNotBlank() }
+                            uploadParentId = customId ?: pcDefaultFolderId
+                            builtPcPath = LocalPcServerSpec.buildDisplayPath(
+                                mode = StorageBackendMode.LOCAL_PC,
+                                pcServerName = pcConfig.displayName,
+                                folderName = customName ?: pcDefaultFolderName
+                            )
+                        } else if (!parsedParts.isNullOrEmpty() && parsedParts[0].startsWith("PC_SUBFOLDER:")) {
+                            val subSpec = parsedParts[0].removePrefix("PC_SUBFOLDER:")
+                            val baseParentId = LocalPcServerSpec.sanitizeRelativePath(
+                                subSpec.substringBefore(":", pcDefaultFolderId)
+                            ) ?: pcDefaultFolderId
+                            val pendingSubName = subSpec.substringAfter(":", "").trim()
+                            uploadParentId = if (pendingSubName.isNotEmpty()) {
+                                LocalPcDriveClient.getOrCreateFolder(pcConfig, pcCreds, pendingSubName, baseParentId)
+                                    ?: baseParentId
+                            } else {
+                                baseParentId
+                            }
+                            val customName = parsedParts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: pcDefaultFolderName
+                            builtPcPath = LocalPcServerSpec.buildDisplayPath(
+                                mode = StorageBackendMode.LOCAL_PC,
+                                pcServerName = pcConfig.displayName,
+                                folderName = customName
+                            )
+                        } else if (!parsedParts.isNullOrEmpty() && parsedParts[0].startsWith("PC:")) {
+                            uploadParentId = LocalPcServerSpec.sanitizeRelativePath(
+                                parsedParts[0].removePrefix("PC:")
+                            ) ?: pcDefaultFolderId
+                            val customName = parsedParts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: pcDefaultFolderName
+                            builtPcPath = LocalPcServerSpec.buildDisplayPath(
+                                mode = StorageBackendMode.LOCAL_PC,
+                                pcServerName = pcConfig.displayName,
+                                folderName = customName
+                            )
+                        } else if (targetSubfolder.isNotEmpty()) {
+                            val subId = cachedPcSubId ?: LocalPcDriveClient.getOrCreateFolder(
+                                config = pcConfig,
+                                creds = pcCreds,
+                                name = targetSubfolder,
+                                parentId = pcDefaultFolderId
+                            )?.also { cachedPcSubId = it } ?: pcDefaultFolderId
+                            uploadParentId = subId
+                            builtPcPath = LocalPcServerSpec.buildDisplayPath(
+                                mode = StorageBackendMode.LOCAL_PC,
+                                pcServerName = pcConfig.displayName,
+                                folderName = pcDefaultFolderName,
+                                subFolderName = targetSubfolder
+                            )
+                        } else {
+                            uploadParentId = pcDefaultFolderId
+                            builtPcPath = LocalPcServerSpec.buildDisplayPath(
+                                mode = StorageBackendMode.LOCAL_PC,
+                                pcServerName = pcConfig.displayName,
+                                folderName = pcDefaultFolderName
+                            )
+                        }
+
+                        val uploaded = LocalPcDriveClient.uploadFile(
+                            config = pcConfig,
+                            creds = pcCreds,
+                            file = file,
+                            mimeType = mimeType,
+                            fileName = doc.fileName,
+                            parentId = uploadParentId
+                        )
+                        if (uploaded) {
+                            if (isPassportDoc) {
+                                pendingPassportPrefs.edit().remove(doc.fileName).apply()
+                            }
+                            pendingUploadPrefs.edit().remove(doc.fileName).apply()
+                            database.documentDao().updateDocument(
+                                doc.copy(
+                                    isUploaded = true,
+                                    drivePath = builtPcPath,
+                                    timestamp = System.currentTimeMillis()
+                                )
+                            )
+                            syncedCount++
+                        } else {
+                            hasTransientFailures = true
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        android.util.Log.w("DriveAutoSyncWorker", "Background PC upload failed for ${doc.fileName}: ${e.message}")
+                        hasTransientFailures = true
+                    } finally {
+                        DriveSyncCoordination.inFlightDocIds.remove(doc.id)
+                    }
+                }
+
+                if (syncedCount > 0) {
+                    showBackgroundSyncSuccessNotification(syncedCount, isLocalPc = true)
+                }
+                return@withContext if (hasTransientFailures) Result.retry() else Result.success()
+            }
+
+            val email = settingsRepository.googleEmail.first()
+            if (email.isNullOrBlank()) {
+                return@withContext Result.success()
             }
 
             var accessToken = try {
@@ -181,7 +321,7 @@ class DriveAutoSyncWorker(
                     val builtDrivePath: String
 
                     if (isPassportDoc) {
-                        val customId = parsedParts?.getOrNull(0)?.takeIf { it.isNotBlank() }
+                        val customId = parsedParts?.getOrNull(0)?.takeIf { it.isNotBlank() && !it.startsWith("PC:") }
                             ?: passportDefaultFolderId?.takeIf { it.isNotBlank() }
                         val customName = parsedParts?.getOrNull(1)?.takeIf { it.isNotBlank() }
                             ?: passportDefaultFolderName?.takeIf { it.isNotBlank() }
@@ -208,7 +348,7 @@ class DriveAutoSyncWorker(
                         }
                         val customName = parsedParts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: defaultFolderName
                         builtDrivePath = "My Drive/$customName"
-                    } else if (!parsedParts.isNullOrEmpty() && parsedParts[0].isNotBlank()) {
+                    } else if (!parsedParts.isNullOrEmpty() && parsedParts[0].isNotBlank() && !parsedParts[0].startsWith("PC")) {
                         uploadParentId = parsedParts[0]
                         val customName = parsedParts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: defaultFolderName
                         builtDrivePath = "My Drive/$customName"
@@ -337,7 +477,7 @@ class DriveAutoSyncWorker(
         return null
     }
 
-    private fun showBackgroundSyncSuccessNotification(syncedCount: Int) {
+    private fun showBackgroundSyncSuccessNotification(syncedCount: Int, isLocalPc: Boolean = false) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val granted = ContextCompat.checkSelfPermission(
@@ -354,7 +494,7 @@ class DriveAutoSyncWorker(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val channel = NotificationChannel(
                     channelId,
-                    "Background Drive Sync",
+                    "Background Sync",
                     NotificationManager.IMPORTANCE_DEFAULT
                 ).apply {
                     description = "Notifies when pending scans finish uploading automatically in the background"
@@ -373,10 +513,16 @@ class DriveAutoSyncWorker(
             )
 
             val label = if (syncedCount == 1) "1 pending document" else "$syncedCount pending documents"
+            val title = if (isLocalPc) "PC Local Drive Sync Complete" else "Google Drive Sync Complete"
+            val body = if (isLocalPc) {
+                "Sent $label directly to your PC over Wi-Fi."
+            } else {
+                "Uploaded $label automatically in the background."
+            }
             val notification = NotificationCompat.Builder(applicationContext, channelId)
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                .setContentTitle("Google Drive Sync Complete")
-                .setContentText("Uploaded $label automatically in the background.")
+                .setContentTitle(title)
+                .setContentText(body)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)
