@@ -24,6 +24,8 @@ import com.example.data.LocalOcrRunner
 import com.example.data.LocalPcSecureStorage
 import com.example.data.LocalPcServerConfig
 import com.example.data.LocalPcServerSpec
+import com.example.data.MultiPageLayoutMode
+import com.example.data.MultiPageLayoutSpec
 import com.example.data.PcServerHealth
 import com.example.data.PortalDocumentPreset
 import com.example.data.PortalPresetMutationResult
@@ -192,7 +194,9 @@ data class PendingDocument(
     val initialPersonName: String,
     val initialDocumentType: String,
     val pageFiles: List<File>? = null,
-    val initialFormat: UploadFormat = UploadFormat.PDF
+    val initialFormat: UploadFormat = UploadFormat.PDF,
+    val layoutMode: MultiPageLayoutMode = MultiPageLayoutMode.AUTO,
+    val isAutoA4IdSheet: Boolean = false
 )
 
 data class BatchGroup(
@@ -267,8 +271,15 @@ class HomeViewModel(
     val activePortalRuleId: StateFlow<String?> = settingsRepository.activePortalRuleId
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    val imageFormat = settingsRepository.imageFormat
-        .stateIn(viewModelScope, SharingStarted.Lazily, "PDF")
+    private val imageFormatWriteSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val _imageFormatOverride = MutableStateFlow<String?>(null)
+
+    val imageFormat: StateFlow<String> = combine(
+        settingsRepository.imageFormat,
+        _imageFormatOverride
+    ) { stored, override ->
+        (override ?: stored).trim().uppercase()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, "PDF")
 
     val compressionCodec = settingsRepository.compressionCodec
         .stateIn(viewModelScope, SharingStarted.Lazily, "WEBP")
@@ -1905,13 +1916,25 @@ class HomeViewModel(
     }
 
     fun applyPortalDocumentRule(portalId: String, rule: PortalDocumentPreset) {
+        val nextFormat = when (rule.format) {
+            PortalRuleFormat.JPEG -> "JPEG"
+            PortalRuleFormat.PDF -> "PDF"
+            PortalRuleFormat.AUTO -> null
+        }
+        val seq = if (nextFormat != null) {
+            _imageFormatOverride.value = nextFormat
+            imageFormatWriteSeq.incrementAndGet()
+        } else {
+            null
+        }
         viewModelScope.launch {
             settingsRepository.setActivePortalSelection(portalId, rule.id)
             settingsRepository.setTargetSizeKb(rule.targetKb)
-            when (rule.format) {
-                PortalRuleFormat.JPEG -> settingsRepository.setImageFormat("JPEG")
-                PortalRuleFormat.PDF -> settingsRepository.setImageFormat("PDF")
-                PortalRuleFormat.AUTO -> Unit
+            if (nextFormat != null && seq != null) {
+                settingsRepository.setImageFormat(nextFormat)
+                if (imageFormatWriteSeq.get() == seq) {
+                    _imageFormatOverride.value = null
+                }
             }
             _subfolderAtLastSizeChange.value = _targetSubfolder.value
         }
@@ -2098,8 +2121,29 @@ class HomeViewModel(
     }
 
     fun updateImageFormat(format: String) {
+        val normalized = format.trim().uppercase()
+        _imageFormatOverride.value = normalized
+        val seq = imageFormatWriteSeq.incrementAndGet()
         viewModelScope.launch {
-            settingsRepository.setImageFormat(format)
+            settingsRepository.setImageFormat(normalized)
+            val currentPortal = activePortalId.value
+            val currentRuleId = activePortalRuleId.value
+            if (currentPortal != null && currentRuleId != null) {
+                val activeRule = portalProfiles.value
+                    .find { it.id == currentPortal }
+                    ?.rules
+                    ?.find { it.id == currentRuleId }
+                val conflictsWithRule = activeRule != null && (
+                    (activeRule.format == PortalRuleFormat.PDF && normalized != "PDF") ||
+                        (activeRule.format == PortalRuleFormat.JPEG && normalized != "JPEG")
+                    )
+                if (conflictsWithRule) {
+                    settingsRepository.setActivePortalSelection(currentPortal, null)
+                }
+            }
+            if (imageFormatWriteSeq.get() == seq) {
+                _imageFormatOverride.value = null
+            }
         }
     }
 
@@ -2156,7 +2200,102 @@ class HomeViewModel(
         _batchVerificationGroups.value = groupedUris
     }
 
+    private val _isUpdatingPendingLayout = MutableStateFlow(false)
+    val isUpdatingPendingLayout: StateFlow<Boolean> = _isUpdatingPendingLayout.asStateFlow()
+    private val pendingLayoutSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private var pendingLayoutJob: kotlinx.coroutines.Job? = null
+
+    private fun cancelPendingLayoutJob() {
+        pendingLayoutSeq.incrementAndGet()
+        pendingLayoutJob?.cancel()
+        pendingLayoutJob = null
+        _isUpdatingPendingLayout.value = false
+    }
+
+    fun updatePendingDocumentLayout(
+        newMode: MultiPageLayoutMode,
+        customTargetSizeKb: Int? = null
+    ) {
+        val pending = _pendingDocuments.value.firstOrNull() ?: return
+        val pages = pending.pageFiles
+        if (pages.isNullOrEmpty() || pages.size < 2) return
+        if (pending.layoutMode == newMode) return
+
+        cancelPendingLayoutJob()
+        val mySeq = pendingLayoutSeq.incrementAndGet()
+        val targetQueueId = pending.queueId
+        val previewTargetKb = (customTargetSizeKb ?: targetSizeKb.value)
+            .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+
+        _isUpdatingPendingLayout.value = true
+        pendingLayoutJob = viewModelScope.launch {
+            var tempCombined: File? = null
+            var compressed: File? = null
+            var committed = false
+            try {
+                val pagePaths = pages.map { it.absolutePath }
+                tempCombined = File(context.cacheDir, "combined_relayout_${java.util.UUID.randomUUID()}.jpeg")
+                val combined = ImageProcessor.combineWithLayout(
+                    paths = pagePaths,
+                    outputFile = tempCombined,
+                    layoutMode = newMode,
+                    isAutoA4IdSheet = pending.isAutoA4IdSheet
+                ) ?: return@launch
+
+                compressed = ImageProcessor.compressImage(
+                    combined,
+                    previewTargetKb,
+                    compressionCodec.value,
+                    autoEnhance = autoEnhanceEnabled.value
+                )
+                try { combined.delete() } catch (_: Exception) {}
+
+                if (pendingLayoutSeq.get() != mySeq) return@launch
+
+                var oldPreview: File? = null
+                var updated = false
+                _pendingDocuments.update { list ->
+                    list.map { item ->
+                        if (item.queueId == targetQueueId) {
+                            oldPreview = item.compressedFile
+                            updated = true
+                            item.copy(
+                                compressedFile = compressed!!,
+                                layoutMode = newMode
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                }
+                if (updated) {
+                    committed = true
+                    if (oldPreview != null && oldPreview!!.absolutePath != compressed!!.absolutePath) {
+                        try { oldPreview!!.delete() } catch (_: Exception) {}
+                    }
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                e.printStackTrace()
+                if (pendingLayoutSeq.get() == mySeq) {
+                    postStatusMessage("Could not update layout: ${e.localizedMessage ?: "error"}", StatusBannerTone.ERROR)
+                }
+            } finally {
+                try { tempCombined?.delete() } catch (_: Exception) {}
+                if (!committed && compressed != null) {
+                    try { compressed!!.delete() } catch (_: Exception) {}
+                }
+                if (pendingLayoutSeq.get() == mySeq) {
+                    _isUpdatingPendingLayout.value = false
+                    pendingLayoutJob = null
+                }
+            }
+        }
+    }
+
     fun cancelPendingDocument(format: UploadFormat? = null) {
+        cancelPendingLayoutJob()
         val pending = _pendingDocuments.value.firstOrNull() ?: return
         try { pending.compressedFile.delete() } catch (e: Exception) {}
         pending.pageFiles?.forEach { file ->
@@ -2628,20 +2767,31 @@ class HomeViewModel(
         _batchVerificationGroups.value = newGroups
     }
 
-    fun processMultiScannedImages(imageUris: List<Uri>, overrideFormat: UploadFormat? = null) {
+    fun processMultiScannedImages(
+        imageUris: List<Uri>,
+        overrideFormat: UploadFormat? = null,
+        layoutMode: MultiPageLayoutMode = MultiPageLayoutMode.AUTO
+    ) {
         if (imageUris.isEmpty()) return
         viewModelScope.launch {
-            processMultiScannedImagesInternal(imageUris, overrideFormat)
+            processMultiScannedImagesInternal(imageUris, overrideFormat, layoutMode)
         }
     }
 
-    private suspend fun processMultiScannedImagesInternal(imageUris: List<Uri>, overrideFormat: UploadFormat? = null) {
+    private suspend fun processMultiScannedImagesInternal(
+        imageUris: List<Uri>,
+        overrideFormat: UploadFormat? = null,
+        layoutMode: MultiPageLayoutMode = MultiPageLayoutMode.AUTO
+    ) {
         if (imageUris.isEmpty()) return
         postProcessing("Copying page images...")
         val queueId = java.util.UUID.randomUUID().toString()
-        val format = overrideFormat ?: if (imageFormat.value.equals("PDF", true)) UploadFormat.PDF 
-                     else if (imageFormat.value.equals("BOTH", true)) UploadFormat.BOTH 
-                     else UploadFormat.JPEG
+        val resolvedFormatSetting = _imageFormatOverride.value ?: settingsRepository.imageFormat.first()
+        val format = overrideFormat ?: when (resolvedFormatSetting.trim().uppercase()) {
+            "PDF" -> UploadFormat.PDF
+            "BOTH" -> UploadFormat.BOTH
+            else -> UploadFormat.JPEG
+        }
             
             val initialItem = QueueItem(
                 id = queueId,
@@ -2762,11 +2912,12 @@ class HomeViewModel(
                 updateQueueStatus(queueId, "Creating preview image...", QueueItemPhase.PROCESSING)
                 val targetCombined = File(context.cacheDir, "combined_multi_${java.util.UUID.randomUUID()}.jpeg")
                 combinedFile = targetCombined
-                val resultFile = if (isId) {
-                    ImageProcessor.combineImagesToA4(pagePaths, targetCombined)
-                } else {
-                    ImageProcessor.combineImages(pagePaths, targetCombined)
-                }
+                val resultFile = ImageProcessor.combineWithLayout(
+                    paths = pagePaths,
+                    outputFile = targetCombined,
+                    layoutMode = layoutMode,
+                    isAutoA4IdSheet = isId
+                )
 
                 if (resultFile == null) {
                     postStatusMessage("Failed to combine images", StatusBannerTone.ERROR)
@@ -2781,23 +2932,14 @@ class HomeViewModel(
 
                 try { resultFile.delete() } catch (_: Exception) {}
 
-                // When a multi-page scan is NOT a 1-sheet ID card pair (so it has 2+ separate pages),
-                // ensure the default format is at least PDF (or BOTH) rather than single-image JPEG.
-                val effectiveFormat = if (!isId && pageFiles.size > 1 && format == UploadFormat.JPEG) {
-                    UploadFormat.PDF
-                } else {
-                    format
-                }
+                // Respect the user's selected upload format (e.g., JPEG stays JPEG even for stacked multi-page scans).
+                val effectiveFormat = format
 
                 _activeQueue.update { it.map { item ->
                     if (item.id == queueId) item.copy(format = effectiveFormat) else item
                 } }
 
-                if (isId) {
-                    pageFiles.forEach { file ->
-                        try { file.delete() } catch (_: Exception) {}
-                    }
-                }
+                val useSingleComposedSheetPdf = MultiPageLayoutSpec.isSingleComposedSheetPdf(layoutMode, isId)
 
                 handedOffToUploadOrPending = true
                 if (showConfirmation.value) {
@@ -2808,11 +2950,19 @@ class HomeViewModel(
                         compressedFile = compressedPreviewFile,
                         initialPersonName = personName,
                         initialDocumentType = documentType,
-                        pageFiles = if (!isId) pageFiles else null,
-                        initialFormat = effectiveFormat
+                        // Keep pageFiles alive while confirming so users can live-switch layouts in the dialog
+                        pageFiles = pageFiles,
+                        initialFormat = effectiveFormat,
+                        layoutMode = layoutMode,
+                        isAutoA4IdSheet = isId
                     )
                     _pendingDocuments.update { it + item }
                 } else {
+                    if (useSingleComposedSheetPdf) {
+                        pageFiles.forEach { file ->
+                            try { file.delete() } catch (_: Exception) {}
+                        }
+                    }
                     clearStatusMessage()
                     updateQueueStatus(queueId, "Saving automatically...", QueueItemPhase.PROCESSING)
 
@@ -2829,7 +2979,7 @@ class HomeViewModel(
                             autoPersonName,
                             documentType,
                             effectiveFormat,
-                            pageFiles = if (!isId) pageFiles else null
+                            pageFiles = if (!useSingleComposedSheetPdf) pageFiles else null
                         )
                     }
                 }
@@ -3017,6 +3167,7 @@ class HomeViewModel(
         format: UploadFormat,
         customTargetSizeKb: Int? = null
     ) {
+        cancelPendingLayoutJob()
         val pending = _pendingDocuments.value.firstOrNull() ?: return
         _pendingDocuments.update { it.drop(1) }
         val queueId = pending.queueId
@@ -3106,7 +3257,11 @@ class HomeViewModel(
                 try {
                     postProcessing("Generating and structuring PDF...")
                     updateQueueStatus(queueId, "Generating structured PDF...", QueueItemPhase.PROCESSING)
-                    if (pending.pageFiles != null && pending.pageFiles.isNotEmpty()) {
+                    val useSingleSheetPdf = MultiPageLayoutSpec.isSingleComposedSheetPdf(
+                        pending.layoutMode,
+                        pending.isAutoA4IdSheet
+                    )
+                    if (!useSingleSheetPdf && pending.pageFiles != null && pending.pageFiles.isNotEmpty()) {
                         ImageProcessor.convertToMultiPagePdf(pending.pageFiles, localPdf, activeTargetSize, autoEnhance = autoEnhanceEnabled.value)
                     } else {
                         ImageProcessor.convertToPdf(localCopy, localPdf, activeTargetSize, autoEnhance = autoEnhanceEnabled.value)
@@ -4366,6 +4521,7 @@ class HomeViewModel(
         format: UploadFormat,
         customTargetSizeKb: Int? = null
     ) {
+        cancelPendingLayoutJob()
         val pending = _pendingDocuments.value.firstOrNull() ?: return
         _pendingDocuments.update { it.drop(1) } // dismiss dialog immediately to allow continued scanning
 
@@ -4397,16 +4553,28 @@ class HomeViewModel(
             val usedKb = (customTargetSizeKb ?: targetSizeKb.value)
                 .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
             settingsRepository.recordRecentTargetSize(usedKb)
-            executeBackgroundUpload(
-                context,
-                queueId,
-                pending.compressedFile,
-                checkedPersonName,
-                checkedDocumentType,
-                format,
-                pageFiles = pending.pageFiles,
-                customTargetSizeKb = customTargetSizeKb
+            val useSingleSheetPdf = MultiPageLayoutSpec.isSingleComposedSheetPdf(
+                pending.layoutMode,
+                pending.isAutoA4IdSheet
             )
+            try {
+                executeBackgroundUpload(
+                    context,
+                    queueId,
+                    pending.compressedFile,
+                    checkedPersonName,
+                    checkedDocumentType,
+                    format,
+                    pageFiles = if (!useSingleSheetPdf) pending.pageFiles else null,
+                    customTargetSizeKb = customTargetSizeKb
+                )
+            } finally {
+                if (useSingleSheetPdf) {
+                    pending.pageFiles?.forEach { file ->
+                        try { file.delete() } catch (_: Exception) {}
+                    }
+                }
+            }
         }
     }
 

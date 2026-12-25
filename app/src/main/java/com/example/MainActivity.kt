@@ -294,6 +294,7 @@ fun MainScreen(
     val statusBannerState by viewModel.statusBannerState.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val pendingDoc by viewModel.pendingDocument.collectAsStateWithLifecycle()
+    val isUpdatingPendingLayout by viewModel.isUpdatingPendingLayout.collectAsStateWithLifecycle()
 
     val authState by viewModel.authState.collectAsStateWithLifecycle()
     val isAdmin by viewModel.isAdmin.collectAsStateWithLifecycle()
@@ -542,6 +543,13 @@ fun MainScreen(
 
     val accumulatedPageUris = remember { mutableStateListOf<Uri>() }
     var multiScanSessionState by remember { mutableStateOf<MultiScanSessionState>(MultiScanSessionState.Idle) }
+    var selectedMultiScanLayout by remember { mutableStateOf(com.example.data.MultiPageLayoutMode.AUTO) }
+
+    LaunchedEffect(multiScanSessionState) {
+        if (multiScanSessionState is MultiScanSessionState.Idle) {
+            selectedMultiScanLayout = com.example.data.MultiPageLayoutMode.AUTO
+        }
+    }
 
     val scanner = remember(autoEnhanceEnabled) {
         val options = GmsDocumentScannerOptions.Builder()
@@ -4418,6 +4426,17 @@ fun MainScreen(
                         }
                     }
 
+                    if (targetEditDocId == null && accumulatedPageUris.size >= 2) {
+                        com.example.ui.MultiPageLayoutPicker(
+                            selectedMode = selectedMultiScanLayout,
+                            pageCount = accumulatedPageUris.size,
+                            onSelectMode = { selectedMultiScanLayout = it },
+                            title = "Combine Layout (${accumulatedPageUris.size} pages)",
+                            tagPrefix = "multiscan_layout",
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+
                     Column(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
@@ -4452,8 +4471,13 @@ fun MainScreen(
                                     }
                                 } else {
                                     val uris = accumulatedPageUris.toList()
-                                    val overrideFormat = if (uris.size > 1) UploadFormat.PDF else null
-                                    viewModel.processMultiScannedImages(uris, overrideFormat)
+                                    val layoutToUse = selectedMultiScanLayout
+                                    selectedMultiScanLayout = com.example.data.MultiPageLayoutMode.AUTO
+                                    viewModel.processMultiScannedImages(
+                                        imageUris = uris,
+                                        overrideFormat = null,
+                                        layoutMode = layoutToUse
+                                    )
                                     accumulatedPageUris.clear()
                                 }
                             },
@@ -4465,7 +4489,16 @@ fun MainScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(imageVector = Icons.Default.Check, contentDescription = "Done")
-                                Text("Finish & Merge PDF", fontWeight = FontWeight.Bold)
+                                val finishActionLabel = if (targetEditDocId != null) {
+                                    "Use ${accumulatedPageUris.size} Page${if (accumulatedPageUris.size == 1) "" else "s"}"
+                                } else {
+                                    when (imageFormat.uppercase()) {
+                                        "PDF" -> if (accumulatedPageUris.size > 1) "Finish & Merge PDF" else "Finish & Save PDF"
+                                        "BOTH" -> "Finish & Save JPEG + PDF"
+                                        else -> if (accumulatedPageUris.size > 1) "Finish & Merge Image" else "Finish & Save Image"
+                                    }
+                                }
+                                Text(finishActionLabel, fontWeight = FontWeight.Bold)
                             }
                         }
 
@@ -4961,14 +4994,14 @@ fun MainScreen(
 
     if (pendingDoc != null) {
         val doc = pendingDoc!!
-        var tempPersonName by remember(doc) {
+        var tempPersonName by remember(doc.queueId) {
             mutableStateOf(
                 if (doc.initialPersonName.equals("Unknown", ignoreCase = true)) "" else doc.initialPersonName
             )
         }
-        var tempDocumentType by remember(doc) { mutableStateOf(doc.initialDocumentType) }
-        var tempUploadFormat by remember(doc) { mutableStateOf(doc.initialFormat) }
-        var tempTargetSize by remember(doc) { mutableStateOf(targetSizeKb.toString()) }
+        var tempDocumentType by remember(doc.queueId) { mutableStateOf(doc.initialDocumentType) }
+        var tempUploadFormat by remember(doc.queueId) { mutableStateOf(doc.initialFormat) }
+        var tempTargetSize by remember(doc.queueId) { mutableStateOf(targetSizeKb.toString()) }
 
         val presets = remember { com.example.data.LocalDocumentOcrParser.QUICK_DOCUMENT_CATEGORIES }
 
@@ -4999,7 +5032,7 @@ fun MainScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    var isPreviewExpanded by remember { mutableStateOf(false) }
+                    var isPreviewExpanded by remember(doc.queueId) { mutableStateOf(false) }
                     val compressedSizeKbLabel = remember(doc.compressedFile) {
                         val kb = doc.compressedFile.length() / 1024f
                         String.format(Locale.US, "%.1f KB", kb)
@@ -5037,7 +5070,21 @@ fun MainScreen(
                                     color = Color(0xFF00E676)
                                 )
                             }
-                            if (!isPreviewExpanded) {
+                            if (isUpdatingPendingLayout) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.Black.copy(alpha = 0.45f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                            }
+                            if (!isPreviewExpanded && !isUpdatingPendingLayout) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
@@ -5053,6 +5100,23 @@ fun MainScreen(
                                 }
                             }
                         }
+                    }
+
+                    val confirmPageCount = doc.pageFiles?.size ?: 0
+                    if (confirmPageCount >= 2) {
+                        com.example.ui.MultiPageLayoutPicker(
+                            selectedMode = doc.layoutMode,
+                            pageCount = confirmPageCount,
+                            onSelectMode = { mode ->
+                                viewModel.updatePendingDocumentLayout(
+                                    newMode = mode,
+                                    customTargetSizeKb = tempTargetSize.toIntOrNull()
+                                )
+                            },
+                            title = "Sheet Layout ($confirmPageCount pages)",
+                            enabled = !isUpdatingPendingLayout,
+                            tagPrefix = "confirm_layout"
+                        )
                     }
 
                     OutlinedTextField(
@@ -5363,6 +5427,7 @@ fun MainScreen(
                         onClick = {
                             viewModel.uploadInBackground(context, tempPersonName, tempDocumentType, tempUploadFormat, finalTargetSize)
                         },
+                        enabled = !isUpdatingPendingLayout,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50)),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
@@ -5372,6 +5437,7 @@ fun MainScreen(
                         onClick = {
                             viewModel.confirmAndUpload(context, tempPersonName, tempDocumentType, tempUploadFormat, finalTargetSize)
                         },
+                        enabled = !isUpdatingPendingLayout,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {

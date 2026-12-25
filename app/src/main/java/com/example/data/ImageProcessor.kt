@@ -506,6 +506,115 @@ object ImageProcessor {
         }
     }
 
+    /**
+     * Combines 1+ scanned images into a single crisp JPEG sheet according to the requested
+     * [MultiPageLayoutMode] with zero cropping and optional hairline page borders.
+     */
+    suspend fun combineWithLayout(
+        paths: List<String>,
+        outputFile: File,
+        layoutMode: MultiPageLayoutMode,
+        isAutoA4IdSheet: Boolean = false
+    ): File? = withContext(Dispatchers.IO) {
+        if (paths.isEmpty()) return@withContext null
+        outputFile.parentFile?.mkdirs()
+
+        if (paths.size == 1) {
+            return@withContext combineImages(paths, outputFile)
+        }
+
+        if (layoutMode == MultiPageLayoutMode.AUTO) {
+            return@withContext if (isAutoA4IdSheet && paths.size == 2) {
+                combineImagesToA4(paths, outputFile)
+            } else {
+                combineImages(paths, outputFile)
+            }
+        }
+
+        var canvasBitmap: Bitmap? = null
+        try {
+            val validEntries = mutableListOf<Pair<String, PageSize>>()
+            for (path in paths) {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, opts)
+                var w = opts.outWidth
+                var h = opts.outHeight
+                if (w <= 0 || h <= 0) continue
+                try {
+                    val exif = ExifInterface(path)
+                    when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                        ExifInterface.ORIENTATION_ROTATE_90,
+                        ExifInterface.ORIENTATION_ROTATE_270,
+                        ExifInterface.ORIENTATION_TRANSPOSE,
+                        ExifInterface.ORIENTATION_TRANSVERSE -> {
+                            val tmp = w
+                            w = h
+                            h = tmp
+                        }
+                    }
+                } catch (_: Exception) {}
+                validEntries.add(path to PageSize(w, h))
+            }
+
+            if (validEntries.isEmpty()) return@withContext null
+            if (validEntries.size == 1) {
+                return@withContext combineImages(listOf(validEntries[0].first), outputFile)
+            }
+
+            val plan = MultiPageLayoutSpec.computeLayout(validEntries.map { it.second }, layoutMode)
+            canvasBitmap = Bitmap.createBitmap(
+                plan.canvasWidth.coerceAtLeast(1),
+                plan.canvasHeight.coerceAtLeast(1),
+                Bitmap.Config.ARGB_8888
+            )
+            val canvas = Canvas(canvasBitmap)
+            canvas.drawColor(0xFFFFFFFF.toInt())
+
+            val borderPaint = if (plan.drawPageBorder) {
+                android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = 0xFFD0D5DD.toInt()
+                    style = android.graphics.Paint.Style.STROKE
+                    strokeWidth = 2.5f
+                }
+            } else {
+                null
+            }
+
+            for (placement in plan.placements) {
+                val path = validEntries.getOrNull(placement.index)?.first ?: continue
+                val targetDim = maxOf(placement.width, placement.height)
+                    .toInt()
+                    .coerceIn(512, 2400)
+                val bmp = decodeSampledBitmap(path, targetDim, targetDim) ?: continue
+                try {
+                    val dest = android.graphics.RectF(
+                        placement.left,
+                        placement.top,
+                        placement.right,
+                        placement.bottom
+                    )
+                    canvas.drawBitmap(bmp, null, dest, highQualityPaint)
+                    if (borderPaint != null) {
+                        canvas.drawRect(dest, borderPaint)
+                    }
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+
+            saveBitmap(canvasBitmap, outputFile)
+            canvasBitmap.recycle()
+            canvasBitmap = null
+            outputFile
+        } catch (e: Throwable) {
+            e.printStackTrace()
+            if (canvasBitmap != null && !canvasBitmap.isRecycled) {
+                canvasBitmap.recycle()
+            }
+            combineImages(paths, outputFile)
+        }
+    }
+
     private fun saveBitmap(bitmap: Bitmap, file: File, format: String = "JPEG") {
         val compressFormat = if (format == "WEBP") {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
