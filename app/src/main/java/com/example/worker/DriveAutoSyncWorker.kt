@@ -139,7 +139,7 @@ class DriveAutoSyncWorker(
             }
 
             if (activeMode == StorageBackendMode.LOCAL_PC) {
-                val pcConfig = settingsRepository.localPcConfig.first()
+                var pcConfig = settingsRepository.localPcConfig.first()
                 val pcCreds = LocalPcSecureStorage.loadCredentials(applicationContext)
                 if (!pcConfig.isConfiguredAndPaired || pcCreds == null) {
                     return@withContext Result.success()
@@ -152,6 +152,16 @@ class DriveAutoSyncWorker(
                 var cachedPcSubId: String? = null
                 var syncedCount = 0
                 var hasTransientFailures = false
+
+                suspend fun <T> withPcReconnect(block: suspend (com.example.data.LocalPcServerConfig) -> T): T {
+                    return com.example.network.LocalPcDiscoveryManager.runWithAutoReconnect(
+                        context = applicationContext,
+                        settingsRepository = settingsRepository,
+                        initialConfig = pcConfig,
+                        onReconnected = { updated -> pcConfig = updated },
+                        block = block
+                    )
+                }
 
                 for (doc in actionableDocs) {
                     if (!DriveSyncCoordination.inFlightDocIds.add(doc.id)) continue
@@ -181,8 +191,9 @@ class DriveAutoSyncWorker(
                                 ) ?: pcDefaultFolderId
                                 val pendingSubName = subSpec.substringAfter(":", "").trim()
                                 uploadParentId = if (pendingSubName.isNotEmpty()) {
-                                    LocalPcDriveClient.getOrCreateFolder(pcConfig, pcCreds, pendingSubName, baseParentId)
-                                        ?: baseParentId
+                                    withPcReconnect { cfg ->
+                                        LocalPcDriveClient.getOrCreateFolder(cfg, pcCreds, pendingSubName, baseParentId)
+                                    } ?: baseParentId
                                 } else {
                                     baseParentId
                                 }
@@ -204,8 +215,9 @@ class DriveAutoSyncWorker(
                             ) ?: pcDefaultFolderId
                             val pendingSubName = subSpec.substringAfter(":", "").trim()
                             uploadParentId = if (pendingSubName.isNotEmpty()) {
-                                LocalPcDriveClient.getOrCreateFolder(pcConfig, pcCreds, pendingSubName, baseParentId)
-                                    ?: baseParentId
+                                withPcReconnect { cfg ->
+                                    LocalPcDriveClient.getOrCreateFolder(cfg, pcCreds, pendingSubName, baseParentId)
+                                } ?: baseParentId
                             } else {
                                 baseParentId
                             }
@@ -226,12 +238,14 @@ class DriveAutoSyncWorker(
                                 folderName = customName
                             )
                         } else if (targetSubfolder.isNotEmpty()) {
-                            val subId = cachedPcSubId ?: LocalPcDriveClient.getOrCreateFolder(
-                                config = pcConfig,
-                                creds = pcCreds,
-                                name = targetSubfolder,
-                                parentId = pcDefaultFolderId
-                            )?.also { cachedPcSubId = it } ?: pcDefaultFolderId
+                            val subId = cachedPcSubId ?: withPcReconnect { cfg ->
+                                LocalPcDriveClient.getOrCreateFolder(
+                                    config = cfg,
+                                    creds = pcCreds,
+                                    name = targetSubfolder,
+                                    parentId = pcDefaultFolderId
+                                )
+                            }?.also { cachedPcSubId = it } ?: pcDefaultFolderId
                             uploadParentId = subId
                             builtPcPath = LocalPcServerSpec.buildDisplayPath(
                                 mode = StorageBackendMode.LOCAL_PC,
@@ -248,14 +262,16 @@ class DriveAutoSyncWorker(
                             )
                         }
 
-                        val uploaded = LocalPcDriveClient.uploadFile(
-                            config = pcConfig,
-                            creds = pcCreds,
-                            file = file,
-                            mimeType = mimeType,
-                            fileName = doc.fileName,
-                            parentId = uploadParentId
-                        )
+                        val uploaded = withPcReconnect { cfg ->
+                            LocalPcDriveClient.uploadFile(
+                                config = cfg,
+                                creds = pcCreds,
+                                file = file,
+                                mimeType = mimeType,
+                                fileName = doc.fileName,
+                                parentId = uploadParentId
+                            )
+                        }
                         if (uploaded) {
                             if (isPassportDoc) {
                                 pendingPassportPrefs.edit().remove(doc.fileName).apply()

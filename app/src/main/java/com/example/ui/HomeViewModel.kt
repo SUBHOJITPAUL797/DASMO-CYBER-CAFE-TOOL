@@ -26,6 +26,7 @@ import com.example.data.LocalPcServerConfig
 import com.example.data.LocalPcServerSpec
 import com.example.data.MultiPageLayoutMode
 import com.example.data.MultiPageLayoutSpec
+import com.example.data.PcDriveVolume
 import com.example.data.PcServerHealth
 import com.example.data.PortalDocumentPreset
 import com.example.data.PortalPresetMutationResult
@@ -196,7 +197,9 @@ data class PendingDocument(
     val pageFiles: List<File>? = null,
     val initialFormat: UploadFormat = UploadFormat.PDF,
     val layoutMode: MultiPageLayoutMode = MultiPageLayoutMode.AUTO,
-    val isAutoA4IdSheet: Boolean = false
+    val isAutoA4IdSheet: Boolean = false,
+    val previewTargetSizeKb: Int = 0,
+    val previewCodec: String = ""
 )
 
 data class BatchGroup(
@@ -281,6 +284,16 @@ class HomeViewModel(
         (override ?: stored).trim().uppercase()
     }.stateIn(viewModelScope, SharingStarted.Eagerly, "PDF")
 
+    private val preferredLayoutWriteSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val _preferredLayoutOverride = MutableStateFlow<MultiPageLayoutMode?>(null)
+
+    val preferredMultiPageLayout: StateFlow<MultiPageLayoutMode> = combine(
+        settingsRepository.preferredMultiPageLayout,
+        _preferredLayoutOverride
+    ) { stored, override ->
+        override ?: stored
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, MultiPageLayoutMode.AUTO)
+
     val compressionCodec = settingsRepository.compressionCodec
         .stateIn(viewModelScope, SharingStarted.Lazily, "WEBP")
 
@@ -304,6 +317,15 @@ class HomeViewModel(
 
     private val _pcConnectionUiState = MutableStateFlow<PcConnectionUiState>(PcConnectionUiState.Idle)
     val pcConnectionUiState: StateFlow<PcConnectionUiState> = _pcConnectionUiState.asStateFlow()
+
+    private val _pcDrives = MutableStateFlow<List<PcDriveVolume>>(emptyList())
+    val pcDrives: StateFlow<List<PcDriveVolume>> = _pcDrives.asStateFlow()
+
+    private val _isLoadingPcDrives = MutableStateFlow(false)
+    val isLoadingPcDrives: StateFlow<Boolean> = _isLoadingPcDrives.asStateFlow()
+
+    private val _isSwitchingPcDrive = MutableStateFlow(false)
+    val isSwitchingPcDrive: StateFlow<Boolean> = _isSwitchingPcDrive.asStateFlow()
 
     private val _isOpeningRemoteFile = MutableStateFlow(false)
     val isOpeningRemoteFile: StateFlow<Boolean> = _isOpeningRemoteFile.asStateFlow()
@@ -1298,6 +1320,23 @@ class HomeViewModel(
         }
     }
 
+    private suspend fun <T> withPcAutoReconnect(
+        initialConfig: LocalPcServerConfig,
+        onConfigUpdated: ((LocalPcServerConfig) -> Unit)? = null,
+        block: suspend (LocalPcServerConfig) -> T
+    ): T {
+        return LocalPcDiscoveryManager.runWithAutoReconnect(
+            context = context,
+            settingsRepository = settingsRepository,
+            initialConfig = initialConfig,
+            onReconnected = { updated ->
+                onConfigUpdated?.invoke(updated)
+                postStatusMessage("Reconnected to PC (${updated.host})", StatusBannerTone.SUCCESS)
+            },
+            block = block
+        )
+    }
+
     private suspend fun getCachedOrFetchPcSubFolder(
         pcConfig: LocalPcServerConfig,
         creds: com.example.data.LocalPcCredentials,
@@ -1321,7 +1360,9 @@ class HomeViewModel(
         try {
             subFolderCache[cacheKey]?.let { return it }
             val subFolderId = retryIO(times = 2) {
-                LocalPcDriveClient.getOrCreateFolder(pcConfig, creds, trimmedSubFolder, parentId)
+                withPcAutoReconnect(pcConfig) { activeCfg ->
+                    LocalPcDriveClient.getOrCreateFolder(activeCfg, creds, trimmedSubFolder, parentId)
+                }
             }
             if (subFolderId != null) {
                 subFolderCache[cacheKey] = subFolderId
@@ -1549,14 +1590,19 @@ class HomeViewModel(
                 try {
                     val rootFolderId = settingsRepository.pcFolderId.first().ifBlank { LocalPcServerSpec.ROOT_FOLDER_ID }
                     val rootNameStr = settingsRepository.pcFolderName.first().ifBlank { pcConfig.rootLabel }
+                    var activePcConfig = pcConfig
                     val (direct, subFolderDefs) = coroutineScope {
                         val directDeferred = async(Dispatchers.IO) {
-                            LocalPcDriveClient.listFiles(pcConfig, creds, rootFolderId).also { list ->
+                            withPcAutoReconnect(activePcConfig, { activePcConfig = it }) { cfg ->
+                                LocalPcDriveClient.listFiles(cfg, creds, rootFolderId)
+                            }.also { list ->
                                 list.forEach { it.folderName = rootNameStr }
                             }
                         }
                         val subFoldersDeferred = async(Dispatchers.IO) {
-                            LocalPcDriveClient.listFolders(pcConfig, creds, rootFolderId)
+                            withPcAutoReconnect(activePcConfig, { activePcConfig = it }) { cfg ->
+                                LocalPcDriveClient.listFolders(cfg, creds, rootFolderId)
+                            }
                         }
                         Pair(directDeferred.await(), subFoldersDeferred.await())
                     }
@@ -1569,7 +1615,7 @@ class HomeViewModel(
                         limitedSubfolders.map { folder ->
                             async(Dispatchers.IO) {
                                 try {
-                                    LocalPcDriveClient.listFiles(pcConfig, creds, folder.id).also { list ->
+                                    LocalPcDriveClient.listFiles(activePcConfig, creds, folder.id).also { list ->
                                         list.forEach { it.folderName = folder.name }
                                     }
                                 } catch (_: Exception) {
@@ -1772,6 +1818,7 @@ class HomeViewModel(
                 if (switchToLocalAfterPair) {
                     setStorageBackendMode(context, StorageBackendMode.LOCAL_PC)
                 }
+                loadPcDrives(context, silent = true)
                 val successMsg = "Paired securely with ${result.config.displayName} (${result.config.rootLabel})"
                 postStatusMessage(successMsg, StatusBannerTone.SUCCESS)
                 onResult(true, successMsg)
@@ -1794,19 +1841,116 @@ class HomeViewModel(
             }
             _pcConnectionUiState.value = PcConnectionUiState.Testing
             try {
-                val health = LocalPcDriveClient.verifyAuthenticatedSession(config, creds)
+                var activeConfig = config
+                val health = withPcAutoReconnect(config, { activeConfig = it }) { cfg ->
+                    LocalPcDriveClient.verifyAuthenticatedSession(cfg, creds)
+                }
+                val newRootLabel = health.rootLabel.ifBlank { activeConfig.rootLabel }
+                val rootChanged = !newRootLabel.equals(activeConfig.rootLabel, ignoreCase = true)
                 settingsRepository.saveLocalPcConfig(
-                    config.copy(
-                        serverName = health.serverName.ifBlank { config.serverName },
-                        rootLabel = health.rootLabel.ifBlank { config.rootLabel }
+                    activeConfig.copy(
+                        serverName = health.serverName.ifBlank { activeConfig.serverName },
+                        rootLabel = newRootLabel,
+                        serverId = health.serverId.ifBlank { activeConfig.serverId }
                     )
                 )
+                if (rootChanged) {
+                    val currentPcFolderId = settingsRepository.pcFolderId.first()
+                    if (currentPcFolderId.equals(LocalPcServerSpec.ROOT_FOLDER_ID, ignoreCase = true)) {
+                        settingsRepository.setPcFolder(LocalPcServerSpec.ROOT_FOLDER_ID, newRootLabel)
+                    }
+                    subFolderCache.clear()
+                }
                 _pcConnectionUiState.value = PcConnectionUiState.Connected(health)
-                postStatusMessage("PC Server online: ${health.serverName} (${health.rootLabel})", StatusBannerTone.SUCCESS)
+                loadPcDrives(context, silent = true)
+                postStatusMessage("PC Server online: ${health.serverName} ($newRootLabel)", StatusBannerTone.SUCCESS)
             } catch (e: Exception) {
                 val errMsg = e.localizedMessage ?: e.message ?: "Could not reach PC server on Wi-Fi"
                 _pcConnectionUiState.value = PcConnectionUiState.Error(errMsg)
                 postStatusMessage("PC connection failed: $errMsg", StatusBannerTone.ERROR)
+            }
+        }
+    }
+
+    fun loadPcDrives(context: Context, silent: Boolean = false) {
+        viewModelScope.launch {
+            val config = settingsRepository.localPcConfig.first()
+            val creds = LocalPcSecureStorage.loadCredentials(context)
+            if (!config.isConfiguredAndPaired || creds == null) {
+                _pcDrives.value = emptyList()
+                return@launch
+            }
+            _isLoadingPcDrives.value = true
+            try {
+                val drives = withPcAutoReconnect(config) { cfg ->
+                    LocalPcDriveClient.listDrives(cfg, creds)
+                }
+                _pcDrives.value = drives
+            } catch (e: Exception) {
+                if (!silent) {
+                    val rawMsg = e.localizedMessage ?: e.message ?: "Could not load PC drives"
+                    val friendlyMsg = if (rawMsg.contains("(404)") || rawMsg.contains("Unknown API endpoint", ignoreCase = true)) {
+                        "Your PC is running an older server script. Tap \"Send PC Server Kit\" below and replace dasmo_pc_server.py on your PC to enable drive switching."
+                    } else {
+                        rawMsg
+                    }
+                    _pcConnectionUiState.value = PcConnectionUiState.Error(friendlyMsg)
+                    postStatusMessage(friendlyMsg, StatusBannerTone.ERROR)
+                }
+            } finally {
+                _isLoadingPcDrives.value = false
+            }
+        }
+    }
+
+    fun switchPcDrive(context: Context, volume: PcDriveVolume) {
+        if (_isSwitchingPcDrive.value || volume.isActive) return
+        viewModelScope.launch {
+            val config = settingsRepository.localPcConfig.first()
+            val creds = LocalPcSecureStorage.loadCredentials(context)
+            if (!config.isConfiguredAndPaired || creds == null) {
+                _pcConnectionUiState.value = PcConnectionUiState.Error("PC Server is not paired yet.")
+                return@launch
+            }
+            _isSwitchingPcDrive.value = true
+            try {
+                var activeConfig = config
+                val health = withPcAutoReconnect(config, { activeConfig = it }) { cfg ->
+                    LocalPcDriveClient.switchActiveRoot(cfg, creds, volume.path)
+                }
+                val newRootLabel = health.rootLabel.ifBlank { volume.label }
+                settingsRepository.saveLocalPcConfig(
+                    activeConfig.copy(
+                        serverName = health.serverName.ifBlank { activeConfig.serverName },
+                        rootLabel = newRootLabel,
+                        serverId = health.serverId.ifBlank { activeConfig.serverId }
+                    )
+                )
+                settingsRepository.setPcFolder(LocalPcServerSpec.ROOT_FOLDER_ID, newRootLabel)
+                settingsRepository.clearPcPassportFolder()
+                settingsRepository.clearPcPrintFolder()
+                subFolderCache.clear()
+                _pcConnectionUiState.value = PcConnectionUiState.Connected(health)
+                _folderBrowserState.value = DriveFolderBrowserState(
+                    pathStack = listOf(GoogleDriveFolder(LocalPcServerSpec.ROOT_FOLDER_ID, newRootLabel))
+                )
+                if (settingsRepository.storageBackendMode.first() == StorageBackendMode.LOCAL_PC) {
+                    fetchSubfolders(context, LocalPcServerSpec.ROOT_FOLDER_ID)
+                    fetchDriveFiles(context)
+                }
+                loadPcDrives(context, silent = true)
+                postStatusMessage("Switched PC drive to ${volume.label} (saved for restarts)", StatusBannerTone.SUCCESS)
+            } catch (e: Exception) {
+                val rawMsg = e.localizedMessage ?: e.message ?: "Failed to switch PC drive"
+                val friendlyMsg = if (rawMsg.contains("(404)") || rawMsg.contains("Unknown API endpoint", ignoreCase = true)) {
+                    "Your PC is running an older server script. Send the latest PC Server Kit to enable drive switching."
+                } else {
+                    rawMsg
+                }
+                _pcConnectionUiState.value = PcConnectionUiState.Error(friendlyMsg)
+                postStatusMessage("Could not switch PC drive: $friendlyMsg", StatusBannerTone.ERROR)
+            } finally {
+                _isSwitchingPcDrive.value = false
             }
         }
     }
@@ -1819,6 +1963,7 @@ class HomeViewModel(
             LocalPcSecureStorage.clearCredentials(context)
             settingsRepository.clearLocalPcPairing()
             subFolderCache.clear()
+            _pcDrives.value = emptyList()
             _pcConnectionUiState.value = PcConnectionUiState.Idle
             _folderBrowserState.value = DriveFolderBrowserState(
                 pathStack = listOf(GoogleDriveFolder("root", "My Drive"))
@@ -1847,13 +1992,15 @@ class HomeViewModel(
                     val config = settingsRepository.localPcConfig.first()
                     val creds = LocalPcSecureStorage.loadCredentials(context)
                     val remoteId = link.removePrefix("dasmo-pc://")
-                    val localCached = LocalPcDriveClient.downloadFileToCache(
-                        context = context,
-                        config = config,
-                        creds = creds,
-                        remoteFileId = remoteId,
-                        displayFileName = file.name
-                    )
+                    val localCached = withPcAutoReconnect(config) { cfg ->
+                        LocalPcDriveClient.downloadFileToCache(
+                            context = context,
+                            config = cfg,
+                            creds = creds,
+                            remoteFileId = remoteId,
+                            displayFileName = file.name
+                        )
+                    }
                     val uri = androidx.core.content.FileProvider.getUriForFile(
                         context,
                         "${context.packageName}.provider",
@@ -2212,20 +2359,45 @@ class HomeViewModel(
         _isUpdatingPendingLayout.value = false
     }
 
+    fun updatePreferredMultiPageLayout(mode: MultiPageLayoutMode) {
+        _preferredLayoutOverride.value = mode
+        val seq = preferredLayoutWriteSeq.incrementAndGet()
+        viewModelScope.launch {
+            settingsRepository.setPreferredMultiPageLayout(mode)
+            if (preferredLayoutWriteSeq.get() == seq) {
+                _preferredLayoutOverride.value = null
+            }
+        }
+    }
+
     fun updatePendingDocumentLayout(
         newMode: MultiPageLayoutMode,
-        customTargetSizeKb: Int? = null
+        customTargetSizeKb: Int? = null,
+        forceRefreshForKb: Boolean = false
     ) {
         val pending = _pendingDocuments.value.firstOrNull() ?: return
         val pages = pending.pageFiles
-        if (pages.isNullOrEmpty() || pages.size < 2) return
-        if (pending.layoutMode == newMode) return
+        if (pages.isNullOrEmpty()) return
+        val isSinglePage = pages.size == 1
+        val previewTargetKb = (customTargetSizeKb ?: targetSizeKb.value)
+            .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
+        val activeCodec = compressionCodec.value
+
+        if (!forceRefreshForKb &&
+            (isSinglePage || pending.layoutMode == newMode) &&
+            pending.previewTargetSizeKb == previewTargetKb &&
+            pending.previewCodec.equals(activeCodec, ignoreCase = true)
+        ) {
+            return
+        }
+
+        if (!isSinglePage && pending.layoutMode != newMode) {
+            updatePreferredMultiPageLayout(newMode)
+        }
 
         cancelPendingLayoutJob()
         val mySeq = pendingLayoutSeq.incrementAndGet()
         val targetQueueId = pending.queueId
-        val previewTargetKb = (customTargetSizeKb ?: targetSizeKb.value)
-            .coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
 
         _isUpdatingPendingLayout.value = true
         pendingLayoutJob = viewModelScope.launch {
@@ -2233,22 +2405,28 @@ class HomeViewModel(
             var compressed: File? = null
             var committed = false
             try {
-                val pagePaths = pages.map { it.absolutePath }
-                tempCombined = File(context.cacheDir, "combined_relayout_${java.util.UUID.randomUUID()}.jpeg")
-                val combined = ImageProcessor.combineWithLayout(
-                    paths = pagePaths,
-                    outputFile = tempCombined,
-                    layoutMode = newMode,
-                    isAutoA4IdSheet = pending.isAutoA4IdSheet
-                ) ?: return@launch
+                val sourceFile: File = if (isSinglePage) {
+                    pages.first()
+                } else {
+                    val pagePaths = pages.map { it.absolutePath }
+                    tempCombined = File(context.cacheDir, "combined_relayout_${java.util.UUID.randomUUID()}.jpeg")
+                    ImageProcessor.combineWithLayout(
+                        paths = pagePaths,
+                        outputFile = tempCombined,
+                        layoutMode = newMode,
+                        isAutoA4IdSheet = pending.isAutoA4IdSheet
+                    ) ?: return@launch
+                }
 
                 compressed = ImageProcessor.compressImage(
-                    combined,
+                    sourceFile,
                     previewTargetKb,
-                    compressionCodec.value,
+                    activeCodec,
                     autoEnhance = autoEnhanceEnabled.value
                 )
-                try { combined.delete() } catch (_: Exception) {}
+                if (!isSinglePage) {
+                    try { sourceFile.delete() } catch (_: Exception) {}
+                }
 
                 if (pendingLayoutSeq.get() != mySeq) return@launch
 
@@ -2261,7 +2439,9 @@ class HomeViewModel(
                             updated = true
                             item.copy(
                                 compressedFile = compressed!!,
-                                layoutMode = newMode
+                                layoutMode = newMode,
+                                previewTargetSizeKb = previewTargetKb,
+                                previewCodec = activeCodec
                             )
                         } else {
                             item
@@ -2350,7 +2530,9 @@ class HomeViewModel(
                 }
                 _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
                 try {
-                    val list = LocalPcDriveClient.listFolders(pcConfig, creds, folderId)
+                    val list = withPcAutoReconnect(pcConfig) { cfg ->
+                        LocalPcDriveClient.listFolders(cfg, creds, folderId)
+                    }
                     _folderBrowserState.update {
                         it.copy(
                             subfolders = list,
@@ -2403,7 +2585,9 @@ class HomeViewModel(
                 if (!pcConfig.isConfiguredAndPaired || creds == null) return@launch
                 _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
                 try {
-                    val list = LocalPcDriveClient.listFolders(pcConfig, creds, id)
+                    val list = withPcAutoReconnect(pcConfig) { cfg ->
+                        LocalPcDriveClient.listFolders(cfg, creds, id)
+                    }
                     _folderBrowserState.update { current ->
                         val updatedStack = current.pathStack + GoogleDriveFolder(id, name)
                         current.copy(
@@ -2465,7 +2649,9 @@ class HomeViewModel(
                     if (currentStack.size > 1) {
                         val updatedStack = currentStack.dropLast(1)
                         val parent = updatedStack.last()
-                        val list = LocalPcDriveClient.listFolders(pcConfig, creds, parent.id)
+                        val list = withPcAutoReconnect(pcConfig) { cfg ->
+                            LocalPcDriveClient.listFolders(cfg, creds, parent.id)
+                        }
                         _folderBrowserState.update {
                             it.copy(
                                 pathStack = updatedStack,
@@ -2537,9 +2723,12 @@ class HomeViewModel(
                 _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
                 try {
                     val targetParentId = _folderBrowserState.value.currentFolderId
-                    val newId = LocalPcDriveClient.getOrCreateFolder(pcConfig, creds, name, targetParentId)
+                    var activePcCfg = pcConfig
+                    val newId = withPcAutoReconnect(activePcCfg, { activePcCfg = it }) { cfg ->
+                        LocalPcDriveClient.getOrCreateFolder(cfg, creds, name, targetParentId)
+                    }
                     if (newId != null) {
-                        val list = LocalPcDriveClient.listFolders(pcConfig, creds, targetParentId)
+                        val list = LocalPcDriveClient.listFolders(activePcCfg, creds, targetParentId)
                         _folderBrowserState.update {
                             it.copy(
                                 subfolders = list,
@@ -2636,8 +2825,11 @@ class HomeViewModel(
                 }
                 _folderBrowserState.update { it.copy(asyncState = FolderBrowserAsyncState.Loading) }
                 try {
-                    val health = LocalPcDriveClient.verifyAuthenticatedSession(pcConfig, creds)
-                    val folders = LocalPcDriveClient.listFolders(pcConfig, creds, LocalPcServerSpec.ROOT_FOLDER_ID)
+                    var activePcCfg = pcConfig
+                    val health = withPcAutoReconnect(activePcCfg, { activePcCfg = it }) { cfg ->
+                        LocalPcDriveClient.verifyAuthenticatedSession(cfg, creds)
+                    }
+                    val folders = LocalPcDriveClient.listFolders(activePcCfg, creds, LocalPcServerSpec.ROOT_FOLDER_ID)
                     val freeInfo = if (health.freeSpaceBytes > 0L) " • Free: ${LocalPcServerSpec.formatByteSize(health.freeSpaceBytes)}" else ""
                     _folderBrowserState.update {
                         it.copy(
@@ -2954,7 +3146,9 @@ class HomeViewModel(
                         pageFiles = pageFiles,
                         initialFormat = effectiveFormat,
                         layoutMode = layoutMode,
-                        isAutoA4IdSheet = isId
+                        isAutoA4IdSheet = isId,
+                        previewTargetSizeKb = targetKb,
+                        previewCodec = compressionCodec.value
                     )
                     _pendingDocuments.update { it + item }
                 } else {
@@ -2979,7 +3173,9 @@ class HomeViewModel(
                             autoPersonName,
                             documentType,
                             effectiveFormat,
-                            pageFiles = if (!useSingleComposedSheetPdf) pageFiles else null
+                            pageFiles = if (!useSingleComposedSheetPdf) pageFiles else null,
+                            customTargetSizeKb = targetKb,
+                            skipImageRecompress = pageFiles.size >= 2
                         )
                     }
                 }
@@ -3005,7 +3201,8 @@ class HomeViewModel(
         personName: String,
         documentType: String,
         format: UploadFormat,
-        newPageUris: List<Uri>? = null
+        newPageUris: List<Uri>? = null,
+        layoutMode: MultiPageLayoutMode = MultiPageLayoutMode.AUTO
     ) {
         viewModelScope.launch {
             postProcessing("Updating document...")
@@ -3086,11 +3283,12 @@ class HomeViewModel(
                         } catch (_: Exception) {}
                     }
 
-                    val resultFile = if (isId) {
-                        ImageProcessor.combineImagesToA4(editPagePaths, combinedFile)
-                    } else {
-                        ImageProcessor.combineImages(editPagePaths, combinedFile)
-                    }
+                    val resultFile = ImageProcessor.combineWithLayout(
+                        paths = editPagePaths,
+                        outputFile = combinedFile,
+                        layoutMode = layoutMode,
+                        isAutoA4IdSheet = isId
+                    )
                     if (resultFile == null) {
                         tempPageFiles.forEach { try { it.delete() } catch (_: Exception) {} }
                         postStatusMessage("Failed to combine images.", StatusBannerTone.ERROR)
@@ -3098,7 +3296,8 @@ class HomeViewModel(
                         return@launch
                     }
 
-                    if (isId) {
+                    val useSingleSheetPdf = MultiPageLayoutSpec.isSingleComposedSheetPdf(layoutMode, isId)
+                    if (useSingleSheetPdf) {
                         tempPageFiles.forEach { try { it.delete() } catch (_: Exception) {} }
                     }
 
@@ -3134,6 +3333,8 @@ class HomeViewModel(
                 clearStatusMessage()
                 updateQueueStatus(queueId, "Syncing changes...", QueueItemPhase.PROCESSING)
 
+                val keepPagesForPdf = tempPageFiles != null &&
+                    !MultiPageLayoutSpec.isSingleComposedSheetPdf(layoutMode, isId)
                 viewModelScope.launch {
                     executeBackgroundUpload(
                         context = context,
@@ -3143,7 +3344,7 @@ class HomeViewModel(
                         checkedDocumentType = checkedDocumentType,
                         format = format,
                         existingDocId = docId,
-                        pageFiles = if (tempPageFiles != null && !isId) tempPageFiles else null,
+                        pageFiles = if (keepPagesForPdf) tempPageFiles else null,
                         previousFileName = oldFileName
                     )
                 }
@@ -3226,11 +3427,24 @@ class HomeViewModel(
 
             val localCopy = File(context.filesDir, finalJpgName)
             try {
-                if (sourceImage.exists()) {
+                val activeCodec = compressionCodec.value
+                val canReusePreview = MultiPageLayoutSpec.shouldReuseCompressedPreview(
+                    previewExists = pending.compressedFile.exists(),
+                    previewLengthBytes = if (pending.compressedFile.exists()) pending.compressedFile.length() else 0L,
+                    previewTargetSizeKb = pending.previewTargetSizeKb,
+                    previewCodec = pending.previewCodec,
+                    requestedTargetSizeKb = activeTargetSize,
+                    requestedCodec = activeCodec,
+                    isFromRawSinglePage = isFromRawSinglePage
+                )
+                if (canReusePreview) {
+                    // Reuse the already-compressed confirmation preview directly to avoid double lossy compression.
+                    pending.compressedFile.copyTo(localCopy, overwrite = true)
+                } else if (sourceImage.exists()) {
                     val recompressed = ImageProcessor.compressImage(
                         file = sourceImage,
                         targetSizeKb = activeTargetSize,
-                        format = compressionCodec.value,
+                        format = activeCodec,
                         autoEnhance = if (isFromRawSinglePage) autoEnhanceEnabled.value else false
                     )
                     recompressed.copyTo(localCopy, overwrite = true)
@@ -3335,14 +3549,16 @@ class HomeViewModel(
                         postProcessing("Sending image to PC (${pcConfig.displayName})...")
                         updateQueueStatus(queueId, "Sending image to PC...", QueueItemPhase.PROCESSING)
                         isJpgUploaded = retryIO(times = 2) {
-                            LocalPcDriveClient.uploadFile(
-                                config = pcConfig,
-                                creds = pcCreds,
-                                file = localCopy,
-                                mimeType = "image/jpeg",
-                                fileName = finalJpgName,
-                                parentId = uploadParentId
-                            )
+                            withPcAutoReconnect(pcConfig) { cfg ->
+                                LocalPcDriveClient.uploadFile(
+                                    config = cfg,
+                                    creds = pcCreds,
+                                    file = localCopy,
+                                    mimeType = "image/jpeg",
+                                    fileName = finalJpgName,
+                                    parentId = uploadParentId
+                                )
+                            }
                         }
                     }
 
@@ -3353,14 +3569,16 @@ class HomeViewModel(
                         postProcessing("Sending PDF to PC (${pcConfig.displayName})...")
                         updateQueueStatus(queueId, "Sending PDF to PC...", QueueItemPhase.PROCESSING)
                         isPdfUploaded = retryIO(times = 2) {
-                            LocalPcDriveClient.uploadFile(
-                                config = pcConfig,
-                                creds = pcCreds,
-                                file = localPdf,
-                                mimeType = "application/pdf",
-                                fileName = finalPdfName,
-                                parentId = uploadParentId
-                            )
+                            withPcAutoReconnect(pcConfig) { cfg ->
+                                LocalPcDriveClient.uploadFile(
+                                    config = cfg,
+                                    creds = pcCreds,
+                                    file = localPdf,
+                                    mimeType = "application/pdf",
+                                    fileName = finalPdfName,
+                                    parentId = uploadParentId
+                                )
+                            }
                         }
                     }
 
@@ -3609,7 +3827,8 @@ class HomeViewModel(
         pageFiles: List<File>? = null,
         customTargetSizeKb: Int? = null,
         previousFileName: String? = null,
-        isAutoRetrySweep: Boolean = false
+        isAutoRetrySweep: Boolean = false,
+        skipImageRecompress: Boolean = false
     ): Boolean {
         var obtainedToken: String? = null
         var finalJpgName = ""
@@ -3675,7 +3894,14 @@ class HomeViewModel(
                         } else {
                             compressedFile
                         }
-                        if (sourceImage.exists() && !sourceImage.name.endsWith(".pdf", ignoreCase = true)) {
+                        val canReuse = skipImageRecompress &&
+                            !isFromRawSinglePage &&
+                            compressedFile.exists() &&
+                            compressedFile.length() > 0L &&
+                            !compressedFile.name.endsWith(".pdf", ignoreCase = true)
+                        if (canReuse) {
+                            compressedFile.copyTo(safeLocalJpg, overwrite = true)
+                        } else if (sourceImage.exists() && !sourceImage.name.endsWith(".pdf", ignoreCase = true)) {
                             val recompressed = ImageProcessor.compressImage(
                                 file = sourceImage,
                                 targetSizeKb = activeTargetSize,
@@ -3869,15 +4095,17 @@ class HomeViewModel(
                         }
                         updateQueueStatus(queueId, "Sending image to PC...", QueueItemPhase.PROCESSING)
                         isJpgUploaded = retryIO(times = 2) {
-                            LocalPcDriveClient.uploadFile(
-                                config = pcConfig,
-                                creds = pcCreds,
-                                file = safeLocalJpg,
-                                mimeType = "image/jpeg",
-                                fileName = finalJpgName,
-                                parentId = uploadParentId,
-                                oldFileName = oldJpgName
-                            )
+                            withPcAutoReconnect(pcConfig) { cfg ->
+                                LocalPcDriveClient.uploadFile(
+                                    config = cfg,
+                                    creds = pcCreds,
+                                    file = safeLocalJpg,
+                                    mimeType = "image/jpeg",
+                                    fileName = finalJpgName,
+                                    parentId = uploadParentId,
+                                    oldFileName = oldJpgName
+                                )
+                            }
                         }
                     }
 
@@ -3887,15 +4115,17 @@ class HomeViewModel(
                         }
                         updateQueueStatus(queueId, "Sending PDF to PC...", QueueItemPhase.PROCESSING)
                         isPdfUploaded = retryIO(times = 2) {
-                            LocalPcDriveClient.uploadFile(
-                                config = pcConfig,
-                                creds = pcCreds,
-                                file = safeLocalPdf,
-                                mimeType = "application/pdf",
-                                fileName = finalPdfName,
-                                parentId = uploadParentId,
-                                oldFileName = oldPdfName
-                            )
+                            withPcAutoReconnect(pcConfig) { cfg ->
+                                LocalPcDriveClient.uploadFile(
+                                    config = cfg,
+                                    creds = pcCreds,
+                                    file = safeLocalPdf,
+                                    mimeType = "application/pdf",
+                                    fileName = finalPdfName,
+                                    parentId = uploadParentId,
+                                    oldFileName = oldPdfName
+                                )
+                            }
                         }
                     }
 
@@ -4405,14 +4635,16 @@ class HomeViewModel(
                         updateQueueStatus(queueId, "Sending merged PDF to PC...", QueueItemPhase.PROCESSING)
                         isUploaded = try {
                             retryIO(times = 2) {
-                                LocalPcDriveClient.uploadFile(
-                                    config = pcConfig,
-                                    creds = pcCreds,
-                                    file = safeLocalCopy,
-                                    mimeType = "application/pdf",
-                                    fileName = finalFileName,
-                                    parentId = effectiveMergeFolderId
-                                )
+                                withPcAutoReconnect(pcConfig) { cfg ->
+                                    LocalPcDriveClient.uploadFile(
+                                        config = cfg,
+                                        creds = pcCreds,
+                                        file = safeLocalCopy,
+                                        mimeType = "application/pdf",
+                                        fileName = finalFileName,
+                                        parentId = effectiveMergeFolderId
+                                    )
+                                }
                             }
                         } catch (ce: kotlinx.coroutines.CancellationException) {
                             throw ce
@@ -4557,6 +4789,18 @@ class HomeViewModel(
                 pending.layoutMode,
                 pending.isAutoA4IdSheet
             )
+            val isFromRawSinglePage = pending.pageFiles != null &&
+                pending.pageFiles.size == 1 &&
+                pending.pageFiles.first().exists()
+            val canReusePreview = MultiPageLayoutSpec.shouldReuseCompressedPreview(
+                previewExists = pending.compressedFile.exists(),
+                previewLengthBytes = if (pending.compressedFile.exists()) pending.compressedFile.length() else 0L,
+                previewTargetSizeKb = pending.previewTargetSizeKb,
+                previewCodec = pending.previewCodec,
+                requestedTargetSizeKb = usedKb,
+                requestedCodec = compressionCodec.value,
+                isFromRawSinglePage = isFromRawSinglePage
+            )
             try {
                 executeBackgroundUpload(
                     context,
@@ -4566,7 +4810,8 @@ class HomeViewModel(
                     checkedDocumentType,
                     format,
                     pageFiles = if (!useSingleSheetPdf) pending.pageFiles else null,
-                    customTargetSizeKb = customTargetSizeKb
+                    customTargetSizeKb = customTargetSizeKb,
+                    skipImageRecompress = canReusePreview
                 )
             } finally {
                 if (useSingleSheetPdf) {
@@ -5044,14 +5289,16 @@ class HomeViewModel(
                             baseFolderId
                         }
                         retryIO(times = 2) {
-                            LocalPcDriveClient.uploadFile(
-                                config = pcConfig,
-                                creds = pcCreds,
-                                file = persistentFile,
-                                mimeType = "image/jpeg",
-                                fileName = finalFileName,
-                                parentId = effectiveParentId
-                            )
+                            withPcAutoReconnect(pcConfig) { cfg ->
+                                LocalPcDriveClient.uploadFile(
+                                    config = cfg,
+                                    creds = pcCreds,
+                                    file = persistentFile,
+                                    mimeType = "image/jpeg",
+                                    fileName = finalFileName,
+                                    parentId = effectiveParentId
+                                )
+                            }
                         }
                     } catch (ce: kotlinx.coroutines.CancellationException) {
                         throw ce
@@ -5243,14 +5490,16 @@ class HomeViewModel(
                     updateQueueStatus(queueId, "Sending to PC ($effectiveFolderName)...", QueueItemPhase.PROCESSING)
                     isUploadedToDrive = try {
                         retryIO(times = 2) {
-                            LocalPcDriveClient.uploadFile(
-                                config = pcConfig,
-                                creds = pcCreds,
-                                file = persistentFile,
-                                mimeType = "application/pdf",
-                                fileName = finalFileName,
-                                parentId = effectiveFolderId
-                            )
+                            withPcAutoReconnect(pcConfig) { cfg ->
+                                LocalPcDriveClient.uploadFile(
+                                    config = cfg,
+                                    creds = pcCreds,
+                                    file = persistentFile,
+                                    mimeType = "application/pdf",
+                                    fileName = finalFileName,
+                                    parentId = effectiveFolderId
+                                )
+                            }
                         }
                     } catch (ce: kotlinx.coroutines.CancellationException) {
                         throw ce
@@ -5723,14 +5972,16 @@ class HomeViewModel(
                                         subfolderResolved = true
                                     }
                                     retryIO(times = 2) {
-                                        LocalPcDriveClient.uploadFile(
-                                            config = pcConfig,
-                                            creds = pcCreds,
-                                            file = outcome.outputFile,
-                                            mimeType = outMimeType,
-                                            fileName = finalFileName,
-                                            parentId = resolvedParentId
-                                        )
+                                        withPcAutoReconnect(pcConfig) { cfg ->
+                                            LocalPcDriveClient.uploadFile(
+                                                config = cfg,
+                                                creds = pcCreds,
+                                                file = outcome.outputFile,
+                                                mimeType = outMimeType,
+                                                fileName = finalFileName,
+                                                parentId = resolvedParentId
+                                            )
+                                        }
                                     }
                                 } else {
                                     val initialToken = getAccessToken(context, email!!)

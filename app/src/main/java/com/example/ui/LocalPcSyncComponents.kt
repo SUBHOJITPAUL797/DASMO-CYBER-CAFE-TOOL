@@ -7,11 +7,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,6 +34,7 @@ import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
@@ -68,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.DiscoveredPcServer
 import com.example.data.LocalPcServerConfig
 import com.example.data.LocalPcServerSpec
+import com.example.data.PcDriveVolume
 import com.example.data.PcServerShareHelper
 import com.example.data.StorageBackendMode
 import kotlinx.coroutines.launch
@@ -176,6 +181,7 @@ fun StorageDestinationModeToggle(
  * Full PC Local Drive (Wi-Fi LAN) pairing, auto-discovery, status, and folder management card
  * rendered inside the Sync tab alongside Google Drive Sync.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LocalPcSyncManagementCard(
     activeMode: StorageBackendMode,
@@ -185,6 +191,11 @@ fun LocalPcSyncManagementCard(
     discoveredServers: List<DiscoveredPcServer>,
     isScanning: Boolean,
     connectionState: PcConnectionUiState,
+    pcDrives: List<PcDriveVolume> = emptyList(),
+    isLoadingDrives: Boolean = false,
+    isSwitchingDrive: Boolean = false,
+    onLoadDrives: () -> Unit = {},
+    onSwitchDrive: (PcDriveVolume) -> Unit = {},
     onSelectBackendMode: (StorageBackendMode) -> Unit,
     onScanWifi: () -> Unit,
     onPairPc: (host: String, port: String, pin: String, useHttps: Boolean, pinnedFp: String) -> Unit,
@@ -441,6 +452,131 @@ fun LocalPcSyncManagementCard(
                             text = "Shared PC Drive: ${pcConfig.rootLabel}",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                // Switch Entire PC Drive Remotely (Persists Across PC Restart)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Storage,
+                                contentDescription = "PC Drives",
+                                tint = emeraldAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "PC DRIVES (SWITCH ANY DRIVE)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            onClick = onLoadDrives,
+                            enabled = !isLoadingDrives && !isSwitchingDrive,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("refresh_pc_drives_button")
+                        ) {
+                            if (isLoadingDrives) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (pcDrives.isEmpty()) "Load Drives" else "Refresh", fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    if (pcDrives.isNotEmpty()) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            pcDrives.forEach { volume ->
+                                val freeText = if (volume.freeSpaceBytes > 0L) {
+                                    " • ${LocalPcServerSpec.formatByteSize(volume.freeSpaceBytes)} free"
+                                } else ""
+                                Surface(
+                                    onClick = { onSwitchDrive(volume) },
+                                    enabled = !isSwitchingDrive && !volume.isActive,
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (volume.isActive) {
+                                        emeraldAccent.copy(alpha = 0.16f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                    },
+                                    border = BorderStroke(
+                                        width = if (volume.isActive) 1.5.dp else 1.dp,
+                                        color = if (volume.isActive) emeraldAccent else MaterialTheme.colorScheme.outlineVariant
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("pc_drive_chip_${volume.label.lowercase().replace(Regex("[^a-z0-9]+"), "_")}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (volume.isActive) {
+                                            Icon(
+                                                imageVector = Icons.Default.CheckCircle,
+                                                contentDescription = "Active PC Drive",
+                                                tint = emeraldAccent,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = "${volume.label}$freeText",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (volume.isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                            color = if (volume.isActive) emeraldAccent else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (isSwitchingDrive) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Text(
+                                    text = "Switching PC drive & saving for restarts...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Selected drive is saved on your PC and stays active after restarts.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else if (!isLoadingDrives) {
+                        Text(
+                            text = "Tap Load Drives to switch between C:, D:, E:, or other PC drives from your phone.",
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }

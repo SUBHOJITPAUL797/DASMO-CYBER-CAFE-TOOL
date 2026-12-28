@@ -96,6 +96,26 @@ object MultiPageLayoutSpec {
     }
 
     /**
+     * Returns true when the confirmation preview file can be reused directly without
+     * running a second lossy compression pass (same target KB, same codec, non-empty file,
+     * and not sourced from an un-compressed raw single page).
+     */
+    fun shouldReuseCompressedPreview(
+        previewExists: Boolean,
+        previewLengthBytes: Long,
+        previewTargetSizeKb: Int,
+        previewCodec: String,
+        requestedTargetSizeKb: Int,
+        requestedCodec: String,
+        isFromRawSinglePage: Boolean
+    ): Boolean {
+        if (isFromRawSinglePage) return false
+        if (!previewExists || previewLengthBytes <= 0L) return false
+        if (previewTargetSizeKb <= 0 || previewTargetSizeKb != requestedTargetSizeKb) return false
+        return previewCodec.isNotBlank() && previewCodec.equals(requestedCodec, ignoreCase = true)
+    }
+
+    /**
      * Provides a clear quality hint for the given page count and layout choice.
      */
     fun qualityHint(mode: MultiPageLayoutMode, pageCount: Int): LayoutQualityHint {

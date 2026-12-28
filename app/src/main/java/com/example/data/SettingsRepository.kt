@@ -46,12 +46,14 @@ class SettingsRepository(private val context: Context) {
     private val PC_SERVER_CERT_SHA256 = stringPreferencesKey("pc_server_cert_sha256")
     private val PC_SERVER_PAIRED = androidx.datastore.preferences.core.booleanPreferencesKey("pc_server_paired")
     private val PC_SERVER_PAIRED_AT = androidx.datastore.preferences.core.longPreferencesKey("pc_server_paired_at")
+    private val PC_SERVER_ID = stringPreferencesKey("pc_server_id")
     private val PC_FOLDER_ID = stringPreferencesKey("pc_folder_id")
     private val PC_FOLDER_NAME = stringPreferencesKey("pc_folder_name")
     private val PC_PASSPORT_FOLDER_ID = stringPreferencesKey("pc_passport_folder_id")
     private val PC_PASSPORT_FOLDER_NAME = stringPreferencesKey("pc_passport_folder_name")
     private val PC_PRINT_FOLDER_ID = stringPreferencesKey("pc_print_folder_id")
     private val PC_PRINT_FOLDER_NAME = stringPreferencesKey("pc_print_folder_name")
+    private val PREFERRED_MULTI_PAGE_LAYOUT = stringPreferencesKey("preferred_multi_page_layout")
 
     val customSizePresetsKb: Flow<List<Int>> = context.dataStore.data
         .map { preferences ->
@@ -117,8 +119,16 @@ class SettingsRepository(private val context: Context) {
                 rootLabel = preferences[PC_SERVER_ROOT_LABEL] ?: "PC Root",
                 certFingerprintSha256 = preferences[PC_SERVER_CERT_SHA256] ?: "",
                 isPaired = preferences[PC_SERVER_PAIRED] ?: false,
-                pairedAtMillis = preferences[PC_SERVER_PAIRED_AT] ?: 0L
+                pairedAtMillis = preferences[PC_SERVER_PAIRED_AT] ?: 0L,
+                serverId = preferences[PC_SERVER_ID] ?: ""
             )
+        }
+
+    val preferredMultiPageLayout: Flow<MultiPageLayoutMode> = context.dataStore.data
+        .map { preferences ->
+            val raw = preferences[PREFERRED_MULTI_PAGE_LAYOUT]
+            MultiPageLayoutMode.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+                ?: MultiPageLayoutMode.AUTO
         }
 
     val pcFolderId: Flow<String> = context.dataStore.data
@@ -349,6 +359,12 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun setPreferredMultiPageLayout(mode: MultiPageLayoutMode) {
+        context.dataStore.edit { preferences ->
+            preferences[PREFERRED_MULTI_PAGE_LAYOUT] = mode.name
+        }
+    }
+
     suspend fun saveLocalPcConfig(config: LocalPcServerConfig) {
         context.dataStore.edit { preferences ->
             preferences[PC_SERVER_HOST] = config.host.trim()
@@ -359,6 +375,7 @@ class SettingsRepository(private val context: Context) {
             preferences[PC_SERVER_CERT_SHA256] = config.certFingerprintSha256.trim()
             preferences[PC_SERVER_PAIRED] = config.isPaired
             preferences[PC_SERVER_PAIRED_AT] = config.pairedAtMillis
+            preferences[PC_SERVER_ID] = config.serverId.trim()
         }
     }
 
@@ -367,6 +384,7 @@ class SettingsRepository(private val context: Context) {
             preferences[PC_SERVER_PAIRED] = false
             preferences[PC_SERVER_PAIRED_AT] = 0L
             preferences[PC_SERVER_CERT_SHA256] = ""
+            preferences[PC_SERVER_ID] = ""
             preferences.remove(PC_FOLDER_ID)
             preferences.remove(PC_FOLDER_NAME)
             preferences.remove(PC_PASSPORT_FOLDER_ID)

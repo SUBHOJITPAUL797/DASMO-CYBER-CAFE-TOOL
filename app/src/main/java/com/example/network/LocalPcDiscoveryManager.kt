@@ -3,8 +3,13 @@ package com.example.network
 import android.content.Context
 import android.net.wifi.WifiManager
 import com.example.data.DiscoveredPcServer
+import com.example.data.LocalPcServerConfig
 import com.example.data.LocalPcServerSpec
+import com.example.data.SettingsRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -12,6 +17,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Discovers running DASMO PC Companion Servers on the local Wi-Fi / LAN using a lightweight
@@ -19,6 +25,101 @@ import java.net.SocketTimeoutException
  * simply populates the picker list so the user avoids typing IP addresses manually.
  */
 object LocalPcDiscoveryManager {
+    private val reconnectMutex = Mutex()
+    private val lastFailedScanAtMs = AtomicLong(0L)
+    private const val RECONNECT_FAILURE_COOLDOWN_MS = 12_000L
+
+    /**
+     * Attempts to re-discover a paired PC on the LAN after a reboot or DHCP IP change.
+     * Deduplicates concurrent scans and applies a short cooldown when no matching PC answers.
+     * Returns the updated [LocalPcServerConfig] (already saved to DataStore) if found.
+     */
+    suspend fun tryReconnectAndSave(
+        context: Context,
+        settingsRepository: SettingsRepository,
+        failedConfig: LocalPcServerConfig,
+        forceScan: Boolean = false
+    ): LocalPcServerConfig? {
+        if (!failedConfig.isPaired) return null
+        return reconnectMutex.withLock {
+            // Another coroutine may have just updated the saved IP while we waited on the mutex
+            val latest = try {
+                settingsRepository.localPcConfig
+            } catch (_: Exception) {
+                null
+            }
+            if (latest != null) {
+                val currentSaved = runCatching {
+                    latest.firstOrNull()
+                }.getOrNull()
+                if (currentSaved != null &&
+                    currentSaved.isConfiguredAndPaired &&
+                    (currentSaved.host != failedConfig.host || currentSaved.port != failedConfig.port)
+                ) {
+                    return@withLock currentSaved
+                }
+            }
+
+            val now = System.currentTimeMillis()
+            if (!forceScan && now - lastFailedScanAtMs.get() < RECONNECT_FAILURE_COOLDOWN_MS) {
+                return@withLock null
+            }
+
+            val discovered = scanLanForPcServers(context = context, timeoutMs = 2400L)
+            val matched = discovered.firstOrNull { candidate ->
+                LocalPcServerSpec.matchesForAutoReconnect(failedConfig, candidate)
+            }
+            if (matched == null) {
+                lastFailedScanAtMs.set(System.currentTimeMillis())
+                return@withLock null
+            }
+
+            lastFailedScanAtMs.set(0L)
+            val updated = failedConfig.copy(
+                host = matched.host,
+                port = matched.port,
+                serverId = matched.serverId.ifBlank { failedConfig.serverId },
+                serverName = matched.serverName.ifBlank { failedConfig.serverName },
+                rootLabel = matched.rootLabel.ifBlank { failedConfig.rootLabel }
+            )
+            if (updated.host != failedConfig.host ||
+                updated.port != failedConfig.port ||
+                updated.serverId != failedConfig.serverId
+            ) {
+                settingsRepository.saveLocalPcConfig(updated)
+            }
+            if (updated.host != failedConfig.host || updated.port != failedConfig.port) {
+                updated
+            } else {
+                null
+            }
+        }
+    }
+
+    /**
+     * Runs [block] against the paired PC and transparently auto-reconnects once if the PC
+     * changed IP address after reboot/DHCP renewal.
+     */
+    suspend fun <T> runWithAutoReconnect(
+        context: Context,
+        settingsRepository: SettingsRepository,
+        initialConfig: LocalPcServerConfig,
+        onReconnected: ((LocalPcServerConfig) -> Unit)? = null,
+        block: suspend (LocalPcServerConfig) -> T
+    ): T {
+        return try {
+            block(initialConfig)
+        } catch (err: Exception) {
+            if (!LocalPcServerSpec.isLikelyUnreachableError(err)) throw err
+            val updated = tryReconnectAndSave(
+                context = context,
+                settingsRepository = settingsRepository,
+                failedConfig = initialConfig
+            ) ?: throw err
+            onReconnected?.invoke(updated)
+            block(updated)
+        }
+    }
 
     suspend fun scanLanForPcServers(
         context: Context,
@@ -95,7 +196,8 @@ object LocalPcDiscoveryManager {
                         certFingerprintSha256 = LocalPcServerSpec.normalizeCertFingerprint(
                             json.optString("certFingerprintSha256", "")
                         ),
-                        lastSeenMillis = System.currentTimeMillis()
+                        lastSeenMillis = System.currentTimeMillis(),
+                        serverId = json.optString("serverId", "").trim()
                     )
                     foundByKey["${server.host}:${server.port}"] = server
                 } catch (_: SocketTimeoutException) {

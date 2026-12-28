@@ -35,6 +35,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -258,7 +261,8 @@ data class DocumentEditDialogState(
     val personName: String,
     val docType: String,
     val format: com.example.ui.UploadFormat,
-    val replacementPageUris: List<Uri>? = null
+    val replacementPageUris: List<Uri>? = null,
+    val replacementLayoutMode: com.example.data.MultiPageLayoutMode = com.example.data.MultiPageLayoutMode.AUTO
 )
 
 sealed interface DashboardOverlayModal {
@@ -328,6 +332,9 @@ fun MainScreen(
     val discoveredPcServers by viewModel.discoveredPcServers.collectAsStateWithLifecycle()
     val isScanningPcServers by viewModel.isScanningPcServers.collectAsStateWithLifecycle()
     val pcConnectionUiState by viewModel.pcConnectionUiState.collectAsStateWithLifecycle()
+    val pcDrives by viewModel.pcDrives.collectAsStateWithLifecycle()
+    val isLoadingPcDrives by viewModel.isLoadingPcDrives.collectAsStateWithLifecycle()
+    val isSwitchingPcDrive by viewModel.isSwitchingPcDrive.collectAsStateWithLifecycle()
     val isOpeningRemoteFile by viewModel.isOpeningRemoteFile.collectAsStateWithLifecycle()
     val pcFolderName by viewModel.pcFolderName.collectAsStateWithLifecycle()
     val googleDriveFolderName by viewModel.googleDriveFolderName.collectAsStateWithLifecycle()
@@ -496,6 +503,9 @@ fun MainScreen(
         if (activeTab == AppScreenTab.FILES && isActiveDestinationReady) {
             viewModel.fetchDriveFiles(context)
         }
+        if (activeTab == AppScreenTab.SYNC && isLocalPcReady) {
+            viewModel.loadPcDrives(context, silent = true)
+        }
         viewModel.updatePublicFolderSize()
     }
 
@@ -541,13 +551,14 @@ fun MainScreen(
     val autoEnhanceEnabled by viewModel.autoEnhanceEnabled.collectAsStateWithLifecycle()
     val useA4Format by viewModel.useA4Format.collectAsStateWithLifecycle()
 
+    val preferredMultiPageLayout by viewModel.preferredMultiPageLayout.collectAsStateWithLifecycle()
     val accumulatedPageUris = remember { mutableStateListOf<Uri>() }
     var multiScanSessionState by remember { mutableStateOf<MultiScanSessionState>(MultiScanSessionState.Idle) }
-    var selectedMultiScanLayout by remember { mutableStateOf(com.example.data.MultiPageLayoutMode.AUTO) }
+    var selectedMultiScanLayout by remember { mutableStateOf(preferredMultiPageLayout) }
 
-    LaunchedEffect(multiScanSessionState) {
+    LaunchedEffect(multiScanSessionState, preferredMultiPageLayout) {
         if (multiScanSessionState is MultiScanSessionState.Idle) {
-            selectedMultiScanLayout = com.example.data.MultiPageLayoutMode.AUTO
+            selectedMultiScanLayout = preferredMultiPageLayout
         }
     }
 
@@ -1081,7 +1092,7 @@ fun MainScreen(
                                     shape = RoundedCornerShape(12.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.List, 
+                                        imageVector = Icons.AutoMirrored.Filled.List,
                                         contentDescription = "Auto-Batch Scan"
                                     )
                                 }
@@ -1730,7 +1741,7 @@ fun MainScreen(
                                                     }
                                                 }
 
-                                                if (canRetryUpload && item.docId != null) {
+                                                if (canRetryUpload) {
                                                     Spacer(modifier = Modifier.height(6.dp))
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
@@ -2897,6 +2908,11 @@ fun MainScreen(
                             discoveredServers = discoveredPcServers,
                             isScanning = isScanningPcServers,
                             connectionState = pcConnectionUiState,
+                            pcDrives = pcDrives,
+                            isLoadingDrives = isLoadingPcDrives,
+                            isSwitchingDrive = isSwitchingPcDrive,
+                            onLoadDrives = { viewModel.loadPcDrives(context) },
+                            onSwitchDrive = { volume -> viewModel.switchPcDrive(context, volume) },
                             onSelectBackendMode = { mode ->
                                 viewModel.setStorageBackendMode(context, mode)
                             },
@@ -3907,7 +3923,7 @@ fun MainScreen(
                                         shape = RoundedCornerShape(12.dp),
                                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
                                     ) {
-                                        Icon(imageVector = Icons.Default.Logout, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                                        Icon(imageVector = Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text("Sign Out & Disconnect", fontWeight = FontWeight.Bold)
                                     }
@@ -4326,197 +4342,63 @@ fun MainScreen(
     val activeReviewSession = multiScanSessionState as? MultiScanSessionState.ReviewingPages
     if (activeReviewSession != null) {
         val targetEditDocId = activeReviewSession.targetEditDocId
-        androidx.compose.ui.window.Dialog(
-            onDismissRequest = {
-                // Do not dismiss on click outside to prevent accidental loss
+        com.example.ui.MultiScanReviewDialog(
+            pageUris = accumulatedPageUris.toList(),
+            isReplacingDocument = targetEditDocId != null,
+            imageFormat = imageFormat,
+            selectedLayout = selectedMultiScanLayout,
+            onSelectLayout = { mode ->
+                selectedMultiScanLayout = mode
+                viewModel.updatePreferredMultiPageLayout(mode)
             },
-            properties = androidx.compose.ui.window.DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 6.dp
-            ) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+            onMovePage = { fromIndex, toIndex ->
+                if (fromIndex in accumulatedPageUris.indices &&
+                    toIndex in accumulatedPageUris.indices &&
+                    fromIndex != toIndex
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Multi-Scan Option",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Text(
-                            text = if (targetEditDocId != null) "Replace Document Pages" else "Multi-Page Scan",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    Text(
-                        text = "You have scanned ${accumulatedPageUris.size} page(s). You can add more pages or finish and process them.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(120.dp)
-                    ) {
-                        items(accumulatedPageUris.size) { index ->
-                            val uri = accumulatedPageUris[index]
-                            Box(
-                                modifier = Modifier
-                                    .width(80.dp)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                Image(
-                                    painter = rememberAsyncImagePainter(model = uri),
-                                    contentDescription = "Page ${index + 1}",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .fillMaxWidth()
-                                        .background(Color.Black.copy(alpha = 0.6f))
-                                        .padding(vertical = 2.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "Page ${index + 1}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(4.dp)
-                                        .size(24.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.5f))
-                                        .clickable {
-                                            accumulatedPageUris.removeAt(index)
-                                            if (accumulatedPageUris.isEmpty()) {
-                                                multiScanSessionState = MultiScanSessionState.Idle
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Remove page",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (targetEditDocId == null && accumulatedPageUris.size >= 2) {
-                        com.example.ui.MultiPageLayoutPicker(
-                            selectedMode = selectedMultiScanLayout,
-                            pageCount = accumulatedPageUris.size,
-                            onSelectMode = { selectedMultiScanLayout = it },
-                            title = "Combine Layout (${accumulatedPageUris.size} pages)",
-                            tagPrefix = "multiscan_layout",
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
-                    }
-
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                launchAdditionalScan()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(imageVector = Icons.Default.Add, contentDescription = "Add")
-                                Text("Scan More Pages", fontWeight = FontWeight.Bold)
-                            }
-                        }
-
-                        Button(
-                            onClick = {
-                                multiScanSessionState = MultiScanSessionState.Idle
-                                if (targetEditDocId != null) {
-                                    val scannedReplacementUris = accumulatedPageUris.toList()
-                                    accumulatedPageUris.clear()
-                                    val currentEditModal = activeOverlayModal as? DashboardOverlayModal.DocumentEdit
-                                    if (currentEditModal != null && currentEditModal.editState.doc.id == targetEditDocId) {
-                                        activeOverlayModal = currentEditModal.copy(
-                                            editState = currentEditModal.editState.copy(replacementPageUris = scannedReplacementUris)
-                                        )
-                                    }
-                                } else {
-                                    val uris = accumulatedPageUris.toList()
-                                    val layoutToUse = selectedMultiScanLayout
-                                    selectedMultiScanLayout = com.example.data.MultiPageLayoutMode.AUTO
-                                    viewModel.processMultiScannedImages(
-                                        imageUris = uris,
-                                        overrideFormat = null,
-                                        layoutMode = layoutToUse
-                                    )
-                                    accumulatedPageUris.clear()
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(imageVector = Icons.Default.Check, contentDescription = "Done")
-                                val finishActionLabel = if (targetEditDocId != null) {
-                                    "Use ${accumulatedPageUris.size} Page${if (accumulatedPageUris.size == 1) "" else "s"}"
-                                } else {
-                                    when (imageFormat.uppercase()) {
-                                        "PDF" -> if (accumulatedPageUris.size > 1) "Finish & Merge PDF" else "Finish & Save PDF"
-                                        "BOTH" -> "Finish & Save JPEG + PDF"
-                                        else -> if (accumulatedPageUris.size > 1) "Finish & Merge Image" else "Finish & Save Image"
-                                    }
-                                }
-                                Text(finishActionLabel, fontWeight = FontWeight.Bold)
-                            }
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                accumulatedPageUris.clear()
-                                multiScanSessionState = MultiScanSessionState.Idle
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                        ) {
-                            Text("Discard All", fontWeight = FontWeight.Bold)
-                        }
+                    val moved = accumulatedPageUris.removeAt(fromIndex)
+                    accumulatedPageUris.add(toIndex, moved)
+                }
+            },
+            onRemovePage = { index ->
+                if (index in accumulatedPageUris.indices) {
+                    accumulatedPageUris.removeAt(index)
+                    if (accumulatedPageUris.isEmpty()) {
+                        multiScanSessionState = MultiScanSessionState.Idle
                     }
                 }
+            },
+            onAddMorePages = { launchAdditionalScan() },
+            onFinish = {
+                multiScanSessionState = MultiScanSessionState.Idle
+                val layoutToUse = selectedMultiScanLayout
+                if (targetEditDocId != null) {
+                    val scannedReplacementUris = accumulatedPageUris.toList()
+                    accumulatedPageUris.clear()
+                    val currentEditModal = activeOverlayModal as? DashboardOverlayModal.DocumentEdit
+                    if (currentEditModal != null && currentEditModal.editState.doc.id == targetEditDocId) {
+                        activeOverlayModal = currentEditModal.copy(
+                            editState = currentEditModal.editState.copy(
+                                replacementPageUris = scannedReplacementUris,
+                                replacementLayoutMode = layoutToUse
+                            )
+                        )
+                    }
+                } else {
+                    val uris = accumulatedPageUris.toList()
+                    viewModel.processMultiScannedImages(
+                        imageUris = uris,
+                        overrideFormat = null,
+                        layoutMode = layoutToUse
+                    )
+                    accumulatedPageUris.clear()
+                }
+            },
+            onDiscardAll = {
+                accumulatedPageUris.clear()
+                multiScanSessionState = MultiScanSessionState.Idle
             }
-        }
+        )
     }
 
     val activeBatchSettingModal = activeOverlayModal as? DashboardOverlayModal.BatchPagesSetting
@@ -4994,463 +4876,29 @@ fun MainScreen(
 
     if (pendingDoc != null) {
         val doc = pendingDoc!!
-        var tempPersonName by remember(doc.queueId) {
-            mutableStateOf(
-                if (doc.initialPersonName.equals("Unknown", ignoreCase = true)) "" else doc.initialPersonName
-            )
-        }
-        var tempDocumentType by remember(doc.queueId) { mutableStateOf(doc.initialDocumentType) }
-        var tempUploadFormat by remember(doc.queueId) { mutableStateOf(doc.initialFormat) }
-        var tempTargetSize by remember(doc.queueId) { mutableStateOf(targetSizeKb.toString()) }
-
-        val presets = remember { com.example.data.LocalDocumentOcrParser.QUICK_DOCUMENT_CATEGORIES }
-
-        AlertDialog(
-            onDismissRequest = { viewModel.cancelPendingDocument(tempUploadFormat) },
-            title = {
-                Text(
-                    text = "Confirm Document Details",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
+        com.example.ui.ConfirmDocumentDialog(
+            doc = doc,
+            defaultTargetSizeKb = targetSizeKb,
+            recentTargetSizesKb = recentTargetSizesKb,
+            customSizePresetsKb = customSizePresetsKb,
+            nameBeforeType = nameBeforeType,
+            isUpdatingPreview = isUpdatingPendingLayout,
+            onRefreshPreview = { mode, targetKb, forceRefreshForKb ->
+                viewModel.updatePendingDocumentLayout(
+                    newMode = mode,
+                    customTargetSizeKb = targetKb,
+                    forceRefreshForKb = forceRefreshForKb
                 )
             },
-            text = {
-                val configuration = LocalConfiguration.current
-                val maxDialogHeight = (configuration.screenHeightDp * 0.62f).dp
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = maxDialogHeight)
-                        .verticalScroll(rememberScrollState())
-                        .padding(vertical = 4.dp)
-                ) {
-                    Text(
-                        text = "Dasmo AI analyzed the document content. Adjust the details to fit your governmental portal requirements.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    var isPreviewExpanded by remember(doc.queueId) { mutableStateOf(false) }
-                    val compressedSizeKbLabel = remember(doc.compressedFile) {
-                        val kb = doc.compressedFile.length() / 1024f
-                        String.format(Locale.US, "%.1f KB", kb)
-                    }
-
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(if (isPreviewExpanded) 260.dp else 118.dp)
-                            .clickable { isPreviewExpanded = !isPreviewExpanded },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            Image(
-                                painter = rememberAsyncImagePainter(model = doc.compressedFile),
-                                contentDescription = "Analysis Preview",
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(6.dp)
-                                    .clip(RoundedCornerShape(8.dp)),
-                                contentScale = if (isPreviewExpanded) ContentScale.Fit else ContentScale.Crop
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(10.dp)
-                                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    "Optimized: $compressedSizeKbLabel (${doc.pageFiles?.size ?: 1} pg)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF00E676)
-                                )
-                            }
-                            if (isUpdatingPendingLayout) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color.Black.copy(alpha = 0.45f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 3.dp,
-                                        modifier = Modifier.size(30.dp)
-                                    )
-                                }
-                            }
-                            if (!isPreviewExpanded && !isUpdatingPendingLayout) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(10.dp)
-                                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        "Tap to expand crop",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    val confirmPageCount = doc.pageFiles?.size ?: 0
-                    if (confirmPageCount >= 2) {
-                        com.example.ui.MultiPageLayoutPicker(
-                            selectedMode = doc.layoutMode,
-                            pageCount = confirmPageCount,
-                            onSelectMode = { mode ->
-                                viewModel.updatePendingDocumentLayout(
-                                    newMode = mode,
-                                    customTargetSizeKb = tempTargetSize.toIntOrNull()
-                                )
-                            },
-                            title = "Sheet Layout ($confirmPageCount pages)",
-                            enabled = !isUpdatingPendingLayout,
-                            tagPrefix = "confirm_layout"
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = tempPersonName,
-                        onValueChange = { tempPersonName = it },
-                        label = { Text("Person's Name") },
-                        singleLine = true,
-                        placeholder = { Text("e.g. Subhojit") },
-                        trailingIcon = {
-                            if (tempPersonName.isNotEmpty()) {
-                                IconButton(onClick = { tempPersonName = "" }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = "Clear Input",
-                                        tint = Color.Gray,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .clickable {
-                                            tempPersonName = "Client_${System.currentTimeMillis() % 100000}"
-                                        }
-                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.1f), RoundedCornerShape(12.dp))
-                                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        "Auto Name",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            focusedLabelColor = MaterialTheme.colorScheme.primary,
-                            unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            cursorColor = MaterialTheme.colorScheme.primary
-                        )
-                    )
-
-                    if (tempPersonName.trim().isEmpty()) {
-                        Text(
-                            text = "⚠ Blank will auto-generate: Client_xxxxx",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Medium,
-                            color = Color(0xFFE65100),
-                            modifier = Modifier.padding(horizontal = 4.dp)
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = tempDocumentType,
-                        onValueChange = { tempDocumentType = it },
-                        label = { Text("Document Type") },
-                        singleLine = true,
-                        placeholder = { Text("e.g. Aadhaar Card") },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            focusedLabelColor = MaterialTheme.colorScheme.primary,
-                            unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            cursorColor = MaterialTheme.colorScheme.primary
-                        )
-                    )
-
-                    Text(
-                        text = "Upload Format",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { tempUploadFormat = UploadFormat.JPEG }
-                                .padding(horizontal = 8.dp)
-                        ) {
-                            RadioButton(
-                                selected = tempUploadFormat == UploadFormat.JPEG,
-                                onClick = { tempUploadFormat = UploadFormat.JPEG }
-                            )
-                            Text("JPEG", style = MaterialTheme.typography.bodySmall)
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { tempUploadFormat = UploadFormat.PDF }
-                                .padding(horizontal = 8.dp)
-                        ) {
-                            RadioButton(
-                                selected = tempUploadFormat == UploadFormat.PDF,
-                                onClick = { tempUploadFormat = UploadFormat.PDF }
-                            )
-                            Text("PDF", style = MaterialTheme.typography.bodySmall)
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { tempUploadFormat = UploadFormat.BOTH }
-                                .padding(horizontal = 8.dp)
-                        ) {
-                            RadioButton(
-                                selected = tempUploadFormat == UploadFormat.BOTH,
-                                onClick = { tempUploadFormat = UploadFormat.BOTH }
-                            )
-                            Text("Both", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-
-                    // Target Output Size Control
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Target Output Size",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        val displaySize = tempTargetSize.toIntOrNull() ?: targetSizeKb
-                        Text(
-                            text = "Limit: ${displaySize} KB",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = tempTargetSize,
-                        onValueChange = { input ->
-                            tempTargetSize = input.filter { it.isDigit() }.take(5)
-                        },
-                        label = { Text("Target Size (KB)") },
-                        placeholder = { Text("e.g. 90") },
-                        trailingIcon = {
-                            Text(
-                                "KB",
-                                modifier = Modifier.padding(end = 12.dp),
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        },
-                        singleLine = true,
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Number
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            focusedLabelColor = MaterialTheme.colorScheme.primary,
-                            unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            cursorColor = MaterialTheme.colorScheme.primary
-                        )
-                    )
-
-                    LastUsedCompressSizeRow(
-                        recentSizesKb = recentTargetSizesKb,
-                        selectedKb = tempTargetSize.toIntOrNull(),
-                        onSelectSize = { recentKb -> tempTargetSize = recentKb.toString() },
-                        tagPrefix = "confirm_last_used"
-                    )
-
-                    TargetSizePresetChipGroup(
-                        presetsKb = customSizePresetsKb,
-                        selectedKb = tempTargetSize.toIntOrNull(),
-                        onSelectPreset = { presetSize -> tempTargetSize = presetSize.toString() },
-                        wrapRows = false,
-                        tagPrefix = "confirm_preset"
-                    )
-
-                    val typedConfirmKb = tempTargetSize.toIntOrNull()
-                    if (typedConfirmKb != null &&
-                        typedConfirmKb in CompressionPresetSpec.MIN_PRESET_KB..CompressionPresetSpec.MAX_PRESET_KB &&
-                        typedConfirmKb !in customSizePresetsKb &&
-                        customSizePresetsKb.size < CompressionPresetSpec.MAX_PRESET_COUNT
-                    ) {
-                        TextButton(
-                            onClick = { viewModel.addCustomSizePreset(typedConfirmKb) },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("confirm_save_preset_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Save $typedConfirmKb KB to Presets", fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-
-                    // Quick category selectors
-                    Text(
-                        text = "Quick Document Presets",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        items(presets.size) { index ->
-                            val preset = presets[index]
-                            val isSelected = tempDocumentType.equals(preset, ignoreCase = true)
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                                border = if (isSelected) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier.clickable { tempDocumentType = preset }
-                            ) {
-                                Text(
-                                    text = preset,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    // Proposed name preview
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                "PORTAL FILENAME PREVIEW",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-							)
-                            Spacer(modifier = Modifier.height(2.dp))
-                            val displayPersonName = tempPersonName.trim().ifEmpty { "Client_xxxxx" }
-                            val displayDocumentType = tempDocumentType.trim().ifEmpty { "Document" }
-                            val displayBaseName = com.example.data.LocalDocumentOcrParser.buildLocalFileNameBase(
-                                personName = displayPersonName,
-                                documentType = displayDocumentType,
-                                nameBeforeType = nameBeforeType
-                            )
-                            val fileExt = when (tempUploadFormat) {
-                                UploadFormat.PDF -> ".pdf"
-                                UploadFormat.JPEG -> ".jpeg"
-                                UploadFormat.BOTH -> ".jpeg + .pdf"
-                            }
-                            val parsedSize = tempTargetSize.toIntOrNull()
-                                ?.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
-                                ?: targetSizeKb
-                            Text(
-                                "$displayBaseName$fileExt (Max: ${parsedSize} KB)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                }
+            onSaveCustomPreset = { kb -> viewModel.addCustomSizePreset(kb) },
+            onUploadBackground = { personName, docType, format, targetKb ->
+                viewModel.uploadInBackground(context, personName, docType, format, targetKb)
             },
-            confirmButton = {
-                val finalTargetSize = tempTargetSize.toIntOrNull()
-                    ?.coerceIn(CompressionPresetSpec.MIN_PRESET_KB, CompressionPresetSpec.MAX_PRESET_KB)
-                    ?: targetSizeKb
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = {
-                            viewModel.uploadInBackground(context, tempPersonName, tempDocumentType, tempUploadFormat, finalTargetSize)
-                        },
-                        enabled = !isUpdatingPendingLayout,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text("Upload in Background", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                    }
-                    Button(
-                        onClick = {
-                            viewModel.confirmAndUpload(context, tempPersonName, tempDocumentType, tempUploadFormat, finalTargetSize)
-                        },
-                        enabled = !isUpdatingPendingLayout,
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text("Sync Directly", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                    }
-                }
+            onSyncDirectly = { personName, docType, format, targetKb ->
+                viewModel.confirmAndUpload(context, personName, docType, format, targetKb)
             },
-            dismissButton = {
-                TextButton(
-                    onClick = { viewModel.cancelPendingDocument(tempUploadFormat) }
-                ) {
-                    Text("Cancel")
-                }
+            onCancel = { format ->
+                viewModel.cancelPendingDocument(format)
             }
         )
     }
@@ -6237,6 +5685,118 @@ fun MainScreen(
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
+                            if (currentEditDialog.replacementPageUris.size >= 2) {
+                                Text(
+                                    text = "Arrange page order before replacing:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    itemsIndexed(currentEditDialog.replacementPageUris) { index, uri ->
+                                        val count = currentEditDialog.replacementPageUris.size
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            modifier = Modifier.width(116.dp)
+                                        ) {
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                modifier = Modifier.padding(6.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(72.dp)
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                                ) {
+                                                    Image(
+                                                        painter = rememberAsyncImagePainter(model = uri),
+                                                        contentDescription = "Replacement page ${index + 1}",
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                    Surface(
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        shape = RoundedCornerShape(bottomEnd = 6.dp),
+                                                        modifier = Modifier.align(Alignment.TopStart)
+                                                    ) {
+                                                        Text(
+                                                            text = "${index + 1}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MaterialTheme.colorScheme.onPrimary,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    IconButton(
+                                                        onClick = {
+                                                            if (index > 0) {
+                                                                val updated = currentEditDialog.replacementPageUris.toMutableList()
+                                                                val item = updated.removeAt(index)
+                                                                updated.add(index - 1, item)
+                                                                activeOverlayModal = activeEditModal.copy(
+                                                                    editState = currentEditDialog.copy(replacementPageUris = updated)
+                                                                )
+                                                            }
+                                                        },
+                                                        enabled = index > 0,
+                                                        modifier = Modifier.testTag("edit_page_move_left_$index")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                                            contentDescription = "Move page ${index + 1} left",
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = {
+                                                            if (index < count - 1) {
+                                                                val updated = currentEditDialog.replacementPageUris.toMutableList()
+                                                                val item = updated.removeAt(index)
+                                                                updated.add(index + 1, item)
+                                                                activeOverlayModal = activeEditModal.copy(
+                                                                    editState = currentEditDialog.copy(replacementPageUris = updated)
+                                                                )
+                                                            }
+                                                        },
+                                                        enabled = index < count - 1,
+                                                        modifier = Modifier.testTag("edit_page_move_right_$index")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                                            contentDescription = "Move page ${index + 1} right",
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                com.example.ui.MultiPageLayoutPicker(
+                                    selectedMode = currentEditDialog.replacementLayoutMode,
+                                    pageCount = currentEditDialog.replacementPageUris.size,
+                                    onSelectMode = { mode ->
+                                        viewModel.updatePreferredMultiPageLayout(mode)
+                                        activeOverlayModal = activeEditModal.copy(
+                                            editState = currentEditDialog.copy(replacementLayoutMode = mode)
+                                        )
+                                    },
+                                    title = "Replace Layout (${currentEditDialog.replacementPageUris.size} pages)",
+                                    tagPrefix = "edit_replace_layout"
+                                )
+                            }
                             Button(
                                 onClick = { launchEditScan(doc.id) },
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
@@ -6259,7 +5819,8 @@ fun MainScreen(
                             personName = currentEditDialog.personName,
                             documentType = currentEditDialog.docType,
                             format = currentEditDialog.format,
-                            newPageUris = currentEditDialog.replacementPageUris
+                            newPageUris = currentEditDialog.replacementPageUris,
+                            layoutMode = currentEditDialog.replacementLayoutMode
                         )
                         activeOverlayModal = DashboardOverlayModal.None
                     },

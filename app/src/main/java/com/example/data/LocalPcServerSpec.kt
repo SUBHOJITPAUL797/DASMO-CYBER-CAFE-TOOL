@@ -25,7 +25,8 @@ data class LocalPcServerConfig(
     val rootLabel: String = "PC Root",
     val certFingerprintSha256: String = "",
     val isPaired: Boolean = false,
-    val pairedAtMillis: Long = 0L
+    val pairedAtMillis: Long = 0L,
+    val serverId: String = ""
 ) {
     val isConfiguredAndPaired: Boolean
         get() = isPaired &&
@@ -58,7 +59,8 @@ data class DiscoveredPcServer(
     val useHttps: Boolean,
     val rootLabel: String,
     val certFingerprintSha256: String = "",
-    val lastSeenMillis: Long = System.currentTimeMillis()
+    val lastSeenMillis: Long = System.currentTimeMillis(),
+    val serverId: String = ""
 )
 
 data class PcServerHealth(
@@ -68,7 +70,17 @@ data class PcServerHealth(
     val useHttps: Boolean,
     val certFingerprintSha256: String,
     val freeSpaceBytes: Long,
-    val pairedDevicesCount: Int
+    val pairedDevicesCount: Int,
+    val serverId: String = "",
+    val rootDir: String = ""
+)
+
+data class PcDriveVolume(
+    val path: String,
+    val label: String,
+    val freeSpaceBytes: Long = -1L,
+    val totalSpaceBytes: Long = -1L,
+    val isActive: Boolean = false
 )
 
 /**
@@ -249,6 +261,80 @@ object LocalPcServerSpec {
         } else {
             "$prefix/$base"
         }
+    }
+
+    /**
+     * Checks whether a LAN-discovered PC server safely represents the same paired PC after a
+     * DHCP IP change or PC reboot. Enforces exact TLS certificate pin match for HTTPS and
+     * prefers persistent `serverId` matching before falling back to name + port for older servers.
+     */
+    fun matchesForAutoReconnect(
+        config: LocalPcServerConfig,
+        candidate: DiscoveredPcServer
+    ): Boolean {
+        if (!config.isPaired) return false
+        if (!isAllowedLanHost(candidate.host)) return false
+        if (candidate.port !in MIN_PORT..MAX_PORT) return false
+        if (candidate.useHttps != config.useHttps) return false
+
+        if (config.useHttps) {
+            val expectedPin = normalizeCertFingerprint(config.certFingerprintSha256)
+            val candidatePin = normalizeCertFingerprint(candidate.certFingerprintSha256)
+            if (expectedPin.length != 64 || !expectedPin.equals(candidatePin, ignoreCase = true)) {
+                return false
+            }
+        }
+
+        val knownId = config.serverId.trim()
+        val foundId = candidate.serverId.trim()
+        if (knownId.isNotEmpty() && foundId.isNotEmpty()) {
+            return knownId.equals(foundId, ignoreCase = true)
+        }
+
+        // Legacy fallback when either side hasn't stored serverId yet
+        val knownName = config.serverName.trim()
+        val foundName = candidate.serverName.trim()
+        return knownName.isNotEmpty() &&
+            foundName.equals(knownName, ignoreCase = true) &&
+            candidate.port == config.port
+    }
+
+    /**
+     * Returns true only for transient LAN reachability errors where rediscovering the PC's
+     * IP address can help (never for auth/revocation/TLS-mismatch errors).
+     */
+    fun isLikelyUnreachableError(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 5) {
+            if (cur is SecurityException || cur is java.security.cert.CertificateException) {
+                return false
+            }
+            if (cur is java.net.ConnectException ||
+                cur is java.net.SocketTimeoutException ||
+                cur is java.net.NoRouteToHostException ||
+                cur is java.net.UnknownHostException ||
+                cur is java.io.InterruptedIOException
+            ) {
+                return true
+            }
+            val msg = cur.message.orEmpty().lowercase(Locale.US)
+            if (msg.contains("401") || msg.contains("403") || msg.contains("revoked") ||
+                msg.contains("not paired") || msg.contains("invalid hmac") ||
+                msg.contains("certificate")
+            ) {
+                return false
+            }
+            if (msg.contains("failed to connect") || msg.contains("timed out") ||
+                msg.contains("connection refused") || msg.contains("no route to host") ||
+                msg.contains("network is unreachable") || msg.contains("connection reset")
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
     }
 
     fun formatByteSize(bytes: Long): String {

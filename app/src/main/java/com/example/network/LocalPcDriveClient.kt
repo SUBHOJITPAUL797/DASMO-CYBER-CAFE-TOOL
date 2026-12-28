@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.data.LocalPcCredentials
 import com.example.data.LocalPcServerConfig
 import com.example.data.LocalPcServerSpec
+import com.example.data.PcDriveVolume
 import com.example.data.PcServerHealth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -204,7 +205,9 @@ object LocalPcDriveClient {
                 certFingerprintSha256 = json.optString("certFingerprintSha256", observedFp)
                     .ifBlank { observedFp },
                 freeSpaceBytes = json.optLong("freeSpaceBytes", -1L),
-                pairedDevicesCount = json.optInt("pairedDevicesCount", 0)
+                pairedDevicesCount = json.optInt("pairedDevicesCount", 0),
+                serverId = json.optString("serverId", "").trim(),
+                rootDir = json.optString("rootDir", "").trim()
             )
         }
     }
@@ -272,7 +275,8 @@ object LocalPcDriveClient {
                     rootLabel = rootLabel,
                     certFingerprintSha256 = finalFp,
                     isPaired = true,
-                    pairedAtMillis = System.currentTimeMillis()
+                    pairedAtMillis = System.currentTimeMillis(),
+                    serverId = json.optString("serverId", "").trim()
                 ),
                 credentials = creds
             )
@@ -306,7 +310,93 @@ object LocalPcDriveClient {
                 useHttps = config.useHttps,
                 certFingerprintSha256 = config.certFingerprintSha256,
                 freeSpaceBytes = json.optLong("freeSpaceBytes", -1L),
-                pairedDevicesCount = json.optInt("pairedDevicesCount", 1)
+                pairedDevicesCount = json.optInt("pairedDevicesCount", 1),
+                serverId = json.optString("serverId", config.serverId).trim(),
+                rootDir = json.optString("rootDir", "").trim()
+            )
+        }
+    }
+
+    suspend fun listDrives(
+        config: LocalPcServerConfig,
+        creds: LocalPcCredentials?
+    ): List<PcDriveVolume> = withContext(Dispatchers.IO) {
+        val validCreds = requireValidConfigAndCreds(config, creds)
+        val client = buildClientForConfig(config.host, config.useHttps, config.certFingerprintSha256)
+        val path = "/api/v1/drives"
+        val emptySha = LocalPcServerSpec.sha256Hex(ByteArray(0))
+        val request = Request.Builder()
+            .url("${config.baseUrl}$path")
+            .get()
+            .addSignedHeaders(validCreds, "GET", path, emptySha)
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw Exception("PC Drive List Error (${response.code}): ${extractServerError(body)}")
+            }
+            val json = JSONObject(body)
+            val arr = json.optJSONArray("drives")
+            val result = mutableListOf<PcDriveVolume>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.getJSONObject(i)
+                    val drivePath = item.optString("path", "").trim()
+                    val label = item.optString("label", drivePath).trim()
+                    if (drivePath.isNotEmpty()) {
+                        result.add(
+                            PcDriveVolume(
+                                path = drivePath,
+                                label = label.ifEmpty { drivePath },
+                                freeSpaceBytes = item.optLong("freeSpaceBytes", -1L),
+                                totalSpaceBytes = item.optLong("totalSpaceBytes", -1L),
+                                isActive = item.optBoolean("isActive", false)
+                            )
+                        )
+                    }
+                }
+            }
+            result
+        }
+    }
+
+    suspend fun switchActiveRoot(
+        config: LocalPcServerConfig,
+        creds: LocalPcCredentials?,
+        rootPath: String
+    ): PcServerHealth = withContext(Dispatchers.IO) {
+        val validCreds = requireValidConfigAndCreds(config, creds)
+        val cleanedPath = rootPath.trim()
+        require(cleanedPath.isNotEmpty()) { "Target PC drive path cannot be empty." }
+        val client = buildClientForConfig(config.host, config.useHttps, config.certFingerprintSha256)
+        val path = "/api/v1/set-root"
+        val bodyBytes = JSONObject().apply {
+            put("rootPath", cleanedPath)
+        }.toString().toByteArray(Charsets.UTF_8)
+        val contentSha = LocalPcServerSpec.sha256Hex(bodyBytes)
+        val request = Request.Builder()
+            .url("${config.baseUrl}$path")
+            .post(bodyBytes.toRequestBody("application/json; charset=UTF-8".toMediaType()))
+            .addSignedHeaders(validCreds, "POST", path, contentSha)
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw Exception("PC Drive Switch Failed (${response.code}): ${extractServerError(body)}")
+            }
+            val json = JSONObject(body)
+            PcServerHealth(
+                serverName = json.optString("serverName", config.displayName),
+                rootLabel = json.optString("rootLabel", config.rootLabel),
+                protocolVersion = json.optInt("protocolVersion", LocalPcServerSpec.PROTOCOL_VERSION),
+                useHttps = config.useHttps,
+                certFingerprintSha256 = config.certFingerprintSha256,
+                freeSpaceBytes = json.optLong("freeSpaceBytes", -1L),
+                pairedDevicesCount = json.optInt("pairedDevicesCount", 1),
+                serverId = json.optString("serverId", config.serverId).trim(),
+                rootDir = json.optString("rootDir", cleanedPath).trim()
             )
         }
     }

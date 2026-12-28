@@ -34,6 +34,18 @@ That's it! All scans, batch PDFs, Passport Photo sheets, Print Studio ID PDFs, a
   adb reverse tcp:8765 tcp:8765
   ```
   Then pair with IP `127.0.0.1` and Port `8765` in the Android app.
+- **Auto-Start on PC Boot / Restart (No manual clicking!)**:
+  Click the **Auto-Start: OFF** button inside the PC server window to switch it to **Auto-Start: ON**.
+  The server will then start silently in the background every time Windows boots/signs in (no black terminal window).
+  Your paired phones stay paired automatically, your selected PC drive/folder is restored automatically, and the Android app auto-discovers your PC even if the router assigns a new IP address after reboot!
+  You can also switch between available PC drives (e.g. `C:\`, `D:\`, `E:\`) directly from your phone inside **Sync → PC Local Drive**.
+  Logs are written to `%APPDATA%\DasmoPcServer\server.log`.
+  CLI options:
+  ```bash
+  python dasmo_pc_server.py --install-autostart
+  python dasmo_pc_server.py --uninstall-autostart
+  python dasmo_pc_server.py --autostart-status
+  ```
 - **Optional HTTPS (TLS Certificate Pinning)**:
   ```bash
   python dasmo_pc_server.py --https --cert server.crt --key server.key

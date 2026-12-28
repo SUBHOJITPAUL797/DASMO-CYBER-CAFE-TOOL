@@ -139,4 +139,63 @@ class MultiPageLayoutSpecTest {
         assertTrue(MultiPageLayoutSpec.isSingleComposedSheetPdf(MultiPageLayoutMode.AUTO, true))
         assertFalse(MultiPageLayoutSpec.isSingleComposedSheetPdf(MultiPageLayoutMode.AUTO, false))
     }
+
+    @Test
+    fun shouldReuseCompressedPreviewAvoidsDoubleCompression() {
+        assertTrue(
+            MultiPageLayoutSpec.shouldReuseCompressedPreview(
+                previewExists = true,
+                previewLengthBytes = 120_000L,
+                previewTargetSizeKb = 250,
+                previewCodec = "WEBP",
+                requestedTargetSizeKb = 250,
+                requestedCodec = "webp",
+                isFromRawSinglePage = false
+            )
+        )
+        assertFalse(
+            MultiPageLayoutSpec.shouldReuseCompressedPreview(
+                previewExists = true,
+                previewLengthBytes = 120_000L,
+                previewTargetSizeKb = 250,
+                previewCodec = "WEBP",
+                requestedTargetSizeKb = 100,
+                requestedCodec = "WEBP",
+                isFromRawSinglePage = false
+            )
+        )
+        assertFalse(
+            MultiPageLayoutSpec.shouldReuseCompressedPreview(
+                previewExists = true,
+                previewLengthBytes = 120_000L,
+                previewTargetSizeKb = 250,
+                previewCodec = "WEBP",
+                requestedTargetSizeKb = 250,
+                requestedCodec = "JPEG",
+                isFromRawSinglePage = false
+            )
+        )
+        assertFalse(
+            MultiPageLayoutSpec.shouldReuseCompressedPreview(
+                previewExists = true,
+                previewLengthBytes = 120_000L,
+                previewTargetSizeKb = 250,
+                previewCodec = "WEBP",
+                requestedTargetSizeKb = 250,
+                requestedCodec = "WEBP",
+                isFromRawSinglePage = true
+            )
+        )
+        assertFalse(
+            MultiPageLayoutSpec.shouldReuseCompressedPreview(
+                previewExists = true,
+                previewLengthBytes = 0L,
+                previewTargetSizeKb = 250,
+                previewCodec = "WEBP",
+                requestedTargetSizeKb = 250,
+                requestedCodec = "WEBP",
+                isFromRawSinglePage = false
+            )
+        )
+    }
 }

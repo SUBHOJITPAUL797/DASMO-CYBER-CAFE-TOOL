@@ -52,6 +52,9 @@ NONCE_TTL_SECONDS = 180
 PAIR_MAX_FAILURES = 5
 PAIR_LOCKOUT_SECONDS = 300
 DEFAULT_MAX_UPLOAD_MB = 100
+AUTOSTART_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "DasmoPcLocalDriveServer"
+LOG_MAX_BYTES = 1 * 1024 * 1024
 
 WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -206,6 +209,133 @@ def default_state_file_path() -> Path:
     return Path.home() / ".dasmo_pc_server" / "state.json"
 
 
+def default_log_file_path() -> Path:
+    return default_state_file_path().parent / "server.log"
+
+
+def append_log_file(line: str, log_file: Optional[Path] = None) -> None:
+    target = log_file or default_log_file_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and target.stat().st_size > LOG_MAX_BYTES:
+            backup = target.with_suffix(".log.old")
+            try:
+                os.replace(target, backup)
+            except OSError:
+                pass
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def _resolve_windows_pythonw() -> str:
+    exe = Path(sys.executable).resolve()
+    if exe.name.lower() == "python.exe":
+        sibling = exe.with_name("pythonw.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return str(exe)
+
+
+def build_autostart_command(
+    script_path: Path,
+    root_dir: Optional[Path] = None,
+    port: int = DEFAULT_PORT,
+    server_name: str = "",
+    use_https: bool = False,
+    cert_path: str = "",
+    key_path: str = "",
+) -> str:
+    python_exe = _resolve_windows_pythonw() if platform.system() == "Windows" else str(Path(sys.executable).resolve())
+    args = [python_exe, str(script_path.resolve()), "--headless"]
+    if port != DEFAULT_PORT:
+        args.extend(["--port", str(port)])
+    if root_dir is not None:
+        args.extend(["--root", str(root_dir.resolve())])
+    if server_name.strip():
+        args.extend(["--name", server_name.strip()])
+    if use_https and cert_path and key_path:
+        args.extend(["--https", "--cert", str(Path(cert_path).resolve()), "--key", str(Path(key_path).resolve())])
+    return subprocess.list2cmdline(args)
+
+
+def get_windows_autostart_command() -> Optional[str]:
+    if platform.system() != "Windows":
+        return None
+    try:
+        import winreg  # type: ignore[import-not-found]
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return str(value) if value else None
+    except OSError:
+        return None
+
+
+def is_windows_autostart_enabled() -> bool:
+    return bool(get_windows_autostart_command())
+
+
+def install_windows_autostart(
+    script_path: Path,
+    root_dir: Optional[Path] = None,
+    port: int = DEFAULT_PORT,
+    server_name: str = "",
+    use_https: bool = False,
+    cert_path: str = "",
+    key_path: str = "",
+) -> Tuple[bool, str]:
+    if platform.system() != "Windows":
+        return False, "Automatic startup toggle is supported on Windows. On Linux/macOS, add this script to crontab @reboot or LaunchAgents."
+    command = build_autostart_command(
+        script_path=script_path,
+        root_dir=root_dir,
+        port=port,
+        server_name=server_name,
+        use_https=use_https,
+        cert_path=cert_path,
+        key_path=key_path,
+    )
+    try:
+        import winreg  # type: ignore[import-not-found]
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
+        return True, f"Auto-start enabled! Server will start silently in the background when Windows starts.\nCommand: {command}"
+    except OSError as exc:
+        return False, f"Could not enable Windows auto-start: {exc}"
+
+
+def uninstall_windows_autostart() -> Tuple[bool, str]:
+    if platform.system() != "Windows":
+        return False, "Automatic startup toggle is supported on Windows only."
+    try:
+        import winreg  # type: ignore[import-not-found]
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            try:
+                winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                return True, "Auto-start is already disabled."
+        return True, "Auto-start disabled. You will need to start the server manually after PC restart."
+    except OSError as exc:
+        return False, f"Could not disable Windows auto-start: {exc}"
+
+
+def check_existing_local_server(port: int) -> bool:
+    """Return True if a DASMO PC server is already listening on loopback."""
+    import urllib.request
+    for scheme in ("http", "https"):
+        url = f"{scheme}://127.0.0.1:{port}/api/v1/health"
+        try:
+            ctx = ssl._create_unverified_context() if scheme == "https" else None
+            with urllib.request.urlopen(url, timeout=1.0, context=ctx) as resp:
+                raw = resp.read(2048).decode("utf-8", errors="ignore")
+                if "protocolVersion" in raw and "serverName" in raw:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 def default_shared_root_dir() -> Path:
     docs = Path.home() / "Documents" / "DASMO_PC_DRIVE"
     docs.mkdir(parents=True, exist_ok=True)
@@ -225,6 +355,101 @@ def format_bytes(num_bytes: int) -> str:
     if kb >= 1.0:
         return f"{kb:.0f} KB"
     return f"{num_bytes} B"
+
+
+def _windows_volume_label(drive_root: str) -> str:
+    if platform.system() != "Windows":
+        return ""
+    try:
+        import ctypes
+        vol_buf = ctypes.create_unicode_buffer(261)
+        fs_buf = ctypes.create_unicode_buffer(261)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(  # type: ignore[attr-defined]
+            ctypes.c_wchar_p(drive_root),
+            vol_buf,
+            len(vol_buf),
+            None,
+            None,
+            None,
+            fs_buf,
+            len(fs_buf),
+        )
+        if ok and vol_buf.value.strip():
+            return vol_buf.value.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def list_available_pc_drives(active_root: Path) -> List[Dict[str, Any]]:
+    """
+    Enumerate accessible PC drives/roots so the paired phone can switch the entire
+    shared drive (e.g. C:\\, D:\\, E:\\, or home folder) securely over Wi-Fi.
+    """
+    active_real = os.path.normcase(os.path.realpath(str(active_root)))
+    entries: List[Dict[str, Any]] = []
+    seen_real: Set[str] = set()
+
+    def _add_candidate(candidate_path: str, label: str) -> None:
+        try:
+            p = Path(candidate_path)
+            if not p.is_dir():
+                return
+            real_path = os.path.realpath(str(p))
+            norm_real = os.path.normcase(real_path)
+            if norm_real in seen_real:
+                return
+            usage = shutil.disk_usage(real_path)
+            # Confirm directory is actually listable (skips unready drives)
+            if platform.system() == "Windows":
+                os.listdir(real_path)
+        except OSError:
+            return
+        seen_real.add(norm_real)
+        entries.append({
+            "path": str(Path(candidate_path)),
+            "label": label,
+            "freeSpaceBytes": int(usage.free),
+            "totalSpaceBytes": int(usage.total),
+            "isActive": (norm_real == active_real),
+        })
+
+    if platform.system() == "Windows":
+        for code in range(ord("A"), ord("Z") + 1):
+            drive_root = f"{chr(code)}:\\"
+            if not os.path.exists(drive_root):
+                continue
+            vol_name = _windows_volume_label(drive_root)
+            label = f"{vol_name} ({chr(code)}:)" if vol_name else f"Drive ({chr(code)}:)"
+            _add_candidate(drive_root, label)
+        # Also include the active root if it is a subfolder inside a drive (e.g. D:\DASMO_SCANS)
+        if active_real not in seen_real:
+            _add_candidate(str(active_root), f"Current: {active_root.name or str(active_root)}")
+    else:
+        _add_candidate(str(active_root), f"Current: {active_root.name or str(active_root)}")
+        home_dir = str(Path.home())
+        _add_candidate(home_dir, f"Home ({Path.home().name})")
+        for mount_base in ("/Volumes", "/mnt", "/media"):
+            base_path = Path(mount_base)
+            if not base_path.is_dir():
+                continue
+            try:
+                for child in sorted(base_path.iterdir(), key=lambda item: item.name.lower()):
+                    if not child.is_dir():
+                        continue
+                    _add_candidate(str(child), f"{child.name}")
+                    if mount_base == "/media":
+                        try:
+                            for sub in sorted(child.iterdir(), key=lambda item: item.name.lower()):
+                                if sub.is_dir():
+                                    _add_candidate(str(sub), f"{sub.name}")
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        _add_candidate("/", "Root (/)")
+
+    return entries
 
 
 def extract_multipart_file(content_type: str, body: bytes, field_name: str = "file") -> Optional[Tuple[str, bytes]]:
@@ -278,12 +503,16 @@ class ServerState:
         self.root_dir: Path = root_dir.resolve()
         if not self.root_dir.is_dir():
             self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.server_id: str = ""
         self.paired_devices: Dict[str, Dict[str, Any]] = {}
         self.seen_nonces: Dict[str, float] = {}
         self.failed_pairs_by_ip: Dict[str, List[float]] = {}
         self.lockout_until_by_ip: Dict[str, float] = {}
         self.pairing_pin: str = self._generate_pin()
         self._load_persisted_state(override_root=(root_dir is not None))
+        if not self.server_id:
+            self.server_id = uuid.uuid4().hex
+            self._save_persisted_state()
 
     def _generate_pin(self) -> str:
         return f"{secrets.randbelow(1_000_000):06d}"
@@ -294,6 +523,9 @@ class ServerState:
         try:
             with open(self.state_file, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+            saved_id = data.get("serverId")
+            if isinstance(saved_id, str) and saved_id.strip():
+                self.server_id = saved_id.strip()
             devices = data.get("pairedDevices")
             if isinstance(devices, dict):
                 self.paired_devices = devices
@@ -309,6 +541,7 @@ class ServerState:
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             payload = {
+                "serverId": self.server_id,
                 "rootDir": str(self.root_dir),
                 "pairedDevices": self.paired_devices,
             }
@@ -324,9 +557,14 @@ class ServerState:
             self.log(f"Warning: could not persist state: {exc}")
 
     def log(self, message: str) -> None:
-        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         line = f"[{stamp}] {message}"
-        print(line, flush=True)
+        if sys.stdout is not None:
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
+        append_log_file(line)
         cb = self.on_log
         if cb is not None:
             try:
@@ -397,8 +635,10 @@ class ServerState:
     def health_payload(self) -> Dict[str, Any]:
         with self.lock:
             return {
+                "serverId": self.server_id,
                 "serverName": self.server_name,
                 "rootLabel": self.get_root_label(),
+                "rootDir": str(self.root_dir),
                 "protocolVersion": PROTOCOL_VERSION,
                 "useHttps": self.use_https,
                 "certFingerprintSha256": self.cert_fingerprint_sha256,
@@ -447,6 +687,7 @@ class ServerState:
             self._save_persisted_state()
 
             response = {
+                "serverId": self.server_id,
                 "deviceId": device_id,
                 "deviceToken": device_token,
                 "signingSecret": signing_secret,
@@ -644,6 +885,17 @@ class DasmoRequestHandler(BaseHTTPRequestHandler):
 
         if route == "/api/v1/session":
             self._send_json(200, self.state.health_payload())
+            return
+
+        if route == "/api/v1/drives":
+            with self.state.lock:
+                current_root = self.state.root_dir
+            drives = list_available_pc_drives(current_root)
+            self._send_json(200, {
+                "activeRootDir": str(current_root),
+                "activeRootLabel": self.state.get_root_label(),
+                "drives": drives,
+            })
             return
 
         if route == "/api/v1/folders":
@@ -902,6 +1154,41 @@ class DasmoRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "id": saved_id, "size": len(file_bytes)})
             return
 
+        if route == "/api/v1/set-root":
+            body, read_err = self._read_body_bytes(max_bytes=16 * 1024)
+            if read_err is not None or body is None:
+                code, msg = read_err or (400, "Invalid request body.")
+                self._send_json(code, {"error": msg})
+                return
+            body_sha = sha256_hex(body)
+            _, auth_err = self.state.verify_signed_request("POST", self.path, self.headers, body_sha)
+            if auth_err is not None:
+                self._send_json(auth_err[0], {"error": auth_err[1]})
+                return
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"error": "Invalid JSON payload."})
+                return
+            raw_root = str(data.get("rootPath", "")).strip()
+            if not raw_root or "\x00" in raw_root:
+                self._send_json(400, {"error": "Invalid target PC drive or folder path."})
+                return
+            try:
+                target_path = Path(raw_root).expanduser()
+                if not target_path.exists() or not target_path.is_dir():
+                    self._send_json(404, {"error": f"PC drive/folder not available: {raw_root}"})
+                    return
+                resolved_target = target_path.resolve()
+                # Ensure readable before switching active root
+                os.listdir(resolved_target)
+            except OSError as exc:
+                self._send_json(403, {"error": f"Cannot access PC drive/folder: {exc}"})
+                return
+            self.state.set_root_dir(resolved_target)
+            self._send_json(200, self.state.health_payload())
+            return
+
         if route == "/api/v1/unpair":
             empty_sha = sha256_hex(b"")
             device_id, auth_err = self.state.verify_signed_request("POST", self.path, self.headers, empty_sha)
@@ -962,6 +1249,7 @@ class LanDiscoveryResponder(threading.Thread):
 
             reply = {
                 "service": "dasmo-pc-server",
+                "serverId": self.state.server_id,
                 "serverName": self.state.server_name,
                 "host": detect_lan_ipv4(peer_ip=sender_ip),
                 "port": self.state.port,
@@ -1001,14 +1289,20 @@ def open_folder_in_explorer(folder_path: Path) -> None:
         pass
 
 
-def launch_gui(state: ServerState, http_server: DasmoHttpServer, discovery: LanDiscoveryResponder) -> None:
+def launch_gui(
+    state: ServerState,
+    http_server: DasmoHttpServer,
+    discovery: LanDiscoveryResponder,
+    cert_path: str = "",
+    key_path: str = "",
+) -> None:
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext
 
     root = tk.Tk()
     root.title("DASMO PC Local Drive Server")
-    root.geometry("680x560")
-    root.minsize(620, 500)
+    root.geometry("740x560")
+    root.minsize(680, 500)
     root.configure(bg="#0F172A")
 
     lan_ip = detect_lan_ipv4()
@@ -1086,6 +1380,54 @@ def launch_gui(state: ServerState, http_server: DasmoHttpServer, discovery: LanD
             state.revoke_all_devices()
             state.rotate_pin()
 
+    autostart_var = tk.StringVar()
+    autostart_btn = tk.Button(
+        btn_row, textvariable=autostart_var,
+        bg="#0F766E", fg="white", activebackground="#115E59", relief="flat",
+        padx=10, pady=6, font=("Segoe UI", 9, "bold"), cursor="hand2"
+    )
+
+    def refresh_autostart_button() -> None:
+        if platform.system() != "Windows":
+            autostart_var.set("Auto-Start (Win Only)")
+            autostart_btn.configure(bg="#475569")
+        elif is_windows_autostart_enabled():
+            autostart_var.set("Auto-Start: ON")
+            autostart_btn.configure(bg="#059669", activebackground="#047857")
+        else:
+            autostart_var.set("Auto-Start: OFF")
+            autostart_btn.configure(bg="#475569", activebackground="#334155")
+
+    def toggle_autostart() -> None:
+        if platform.system() != "Windows":
+            messagebox.showinfo(
+                "Auto-Start on Boot",
+                "One-click auto-start is supported on Windows.\n\nOn Linux/macOS, add this command to crontab (@reboot) or LaunchAgents:\npython3 dasmo_pc_server.py --headless"
+            )
+            return
+        if is_windows_autostart_enabled():
+            ok, msg = uninstall_windows_autostart()
+        else:
+            # Omit --root so auto-start always restores the latest saved drive/folder from state.json
+            ok, msg = install_windows_autostart(
+                script_path=Path(__file__),
+                root_dir=None,
+                port=state.port,
+                server_name=state.server_name,
+                use_https=state.use_https,
+                cert_path=cert_path,
+                key_path=key_path,
+            )
+        refresh_autostart_button()
+        if ok:
+            state.log(msg.splitlines()[0])
+            messagebox.showinfo("Windows Auto-Start", msg)
+        else:
+            messagebox.showerror("Windows Auto-Start Error", msg)
+
+    autostart_btn.configure(command=toggle_autostart)
+    refresh_autostart_button()
+
     tk.Button(
         btn_row, text="Change Shared Folder...", command=choose_folder,
         bg="#2563EB", fg="white", activebackground="#1D4ED8", relief="flat",
@@ -1096,6 +1438,7 @@ def launch_gui(state: ServerState, http_server: DasmoHttpServer, discovery: LanD
         bg="#334155", fg="white", activebackground="#475569", relief="flat",
         padx=12, pady=6, font=("Segoe UI", 9), cursor="hand2"
     ).pack(side="left", padx=(0, 8))
+    autostart_btn.pack(side="left", padx=(0, 8))
     tk.Button(
         btn_row, text="Revoke All Phones", command=revoke_all,
         bg="#991B1B", fg="white", activebackground="#7F1D1D", relief="flat",
@@ -1143,24 +1486,56 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--root", type=str, default="", help="PC folder or drive to share (e.g. D:\\DASMO_SCANS)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"TCP port (default: {DEFAULT_PORT})")
     parser.add_argument("--name", type=str, default=socket.gethostname(), help="Friendly PC display name")
-    parser.add_argument("--headless", action="store_true", help="Run in terminal without desktop GUI window")
+    parser.add_argument("--headless", action="store_true", help="Run silently without desktop GUI window")
     parser.add_argument("--https", action="store_true", help="Enable HTTPS TLS (requires --cert and --key)")
     parser.add_argument("--cert", type=str, default="", help="Path to PEM TLS certificate")
     parser.add_argument("--key", type=str, default="", help="Path to PEM TLS private key")
     parser.add_argument("--max-upload-mb", type=int, default=DEFAULT_MAX_UPLOAD_MB, help="Max file size in MB")
+    parser.add_argument("--install-autostart", action="store_true", help="Register server to start automatically on Windows boot/login")
+    parser.add_argument("--uninstall-autostart", action="store_true", help="Remove server from Windows automatic startup")
+    parser.add_argument("--autostart-status", action="store_true", help="Print whether Windows auto-start is enabled")
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     if args.port < 1024 or args.port > 65535:
-        print("Error: --port must be between 1024 and 65535.", file=sys.stderr)
+        if sys.stderr is not None:
+            print("Error: --port must be between 1024 and 65535.", file=sys.stderr)
         return 1
+
+    if args.autostart_status:
+        cmd = get_windows_autostart_command()
+        if cmd:
+            print(f"Auto-start: ENABLED\nCommand: {cmd}")
+        else:
+            print("Auto-start: DISABLED")
+        return 0
+
+    if args.uninstall_autostart:
+        ok, msg = uninstall_windows_autostart()
+        print(msg)
+        return 0 if ok else 1
+
+    if args.install_autostart:
+        root_override = Path(args.root).expanduser() if args.root.strip() else None
+        ok, msg = install_windows_autostart(
+            script_path=Path(__file__),
+            root_dir=root_override,
+            port=args.port,
+            server_name=args.name,
+            use_https=args.https,
+            cert_path=args.cert,
+            key_path=args.key,
+        )
+        print(msg)
+        return 0 if ok else 1
 
     cert_fp = ""
     if args.https:
         if not args.cert or not args.key or not os.path.isfile(args.cert) or not os.path.isfile(args.key):
-            print("Error: --https requires valid --cert and --key PEM files.", file=sys.stderr)
+            if sys.stderr is not None:
+                print("Error: --https requires valid --cert and --key PEM files.", file=sys.stderr)
             return 1
         cert_fp = compute_cert_fingerprint_sha256(args.cert)
 
@@ -1193,7 +1568,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     if explicit_root:
         state.set_root_dir(initial_root)
 
-    http_server = DasmoHttpServer(("0.0.0.0", args.port), state)
+    try:
+        http_server = DasmoHttpServer(("0.0.0.0", args.port), state)
+    except OSError as exc:
+        already_running = check_existing_local_server(args.port)
+        msg = (
+            f"DASMO PC Server is already running in the background on port {args.port}!"
+            if already_running
+            else f"Could not start server on port {args.port}: {exc}"
+        )
+        state.log(msg)
+        if not args.headless:
+            try:
+                import tkinter as tk
+                from tkinter import messagebox
+                _r = tk.Tk()
+                _r.withdraw()
+                messagebox.showinfo("DASMO PC Server", msg)
+                _r.destroy()
+            except Exception:
+                pass
+        return 0 if already_running else 1
+
     if args.https:
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -1204,22 +1600,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     discovery.start()
 
     lan_ip = detect_lan_ipv4()
-    print("=" * 62)
-    print("  DASMO CYBER CAFE — LOCAL PC DRIVE SERVER")
-    print("=" * 62)
-    print(f"  PC Name       : {state.server_name}")
-    print(f"  Wi-Fi Address : {lan_ip}:{state.port} ({'HTTPS' if state.use_https else 'HTTP + HMAC'})")
-    print(f"  Shared Folder : {state.root_dir}")
-    print(f"  6-Digit PIN   : {state.pairing_pin}")
-    if cert_fp:
-        print(f"  TLS SHA-256   : {cert_fp}")
-    print("=" * 62)
+    banner = (
+        f"Server started | name={state.server_name} | id={state.server_id[:8]} | "
+        f"addr={lan_ip}:{state.port} ({'HTTPS' if state.use_https else 'HTTP+HMAC'}) | "
+        f"root={state.root_dir} | paired={len(state.paired_devices)}"
+    )
+    state.log(banner)
+    if sys.stdout is not None:
+        print("=" * 62)
+        print("  DASMO CYBER CAFE — LOCAL PC DRIVE SERVER")
+        print("=" * 62)
+        print(f"  PC Name       : {state.server_name}")
+        print(f"  Wi-Fi Address : {lan_ip}:{state.port} ({'HTTPS' if state.use_https else 'HTTP + HMAC'})")
+        print(f"  Shared Folder : {state.root_dir}")
+        print(f"  6-Digit PIN   : {state.pairing_pin}")
+        print(f"  Auto-Start    : {'ON (Windows Startup)' if is_windows_autostart_enabled() else 'OFF'}")
+        if cert_fp:
+            print(f"  TLS SHA-256   : {cert_fp}")
+        print("=" * 62)
 
     if args.headless:
         try:
             http_server.serve_forever()
         except KeyboardInterrupt:
-            print("\nStopping DASMO PC Server...")
+            state.log("Stopping DASMO PC Server...")
         finally:
             discovery.stop()
             http_server.server_close()
@@ -1228,9 +1632,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     server_thread = threading.Thread(target=http_server.serve_forever, daemon=True, name="DasmoHttp")
     server_thread.start()
     try:
-        launch_gui(state, http_server, discovery)
+        launch_gui(state, http_server, discovery, cert_path=args.cert, key_path=args.key)
     except Exception as exc:
-        print(f"Desktop window unavailable ({exc}); running in terminal mode. Press Ctrl+C to stop.")
+        state.log(f"Desktop window unavailable ({exc}); running in background mode.")
         try:
             while server_thread.is_alive():
                 time.sleep(0.5)
